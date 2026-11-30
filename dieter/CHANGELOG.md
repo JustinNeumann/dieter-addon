@@ -2,6 +2,38 @@
 
 Version = bundled Dieter release + add-on revision (`0.6.429.1` = Dieter 0.6.429, add-on revision 1).
 
+## 0.6.431.51 (2026-11-23)
+
+- **Fix: Antigravity harness corrupted-media recovery, CLI 1.5.15, and HarnessAgent sandbox deprecation.**
+  - **Antigravity CLI updated from 1.4.8 to 1.5.15** (SHA512-verified for arm64 and amd64): includes the upstream
+    fixes where viewing a corrupt or oversized image via `read_file` returns a tool error instead of permanently
+    poisoning every subsequent turn with `INVALID_ARGUMENT (code 400): Unable to process input: the file or media data
+    is empty, corrupted, or malformed.`, plus retried stream-json turns reporting `SUCCESS` correctly.
+  - **Corrupted stored-conversation recovery (`patches/antigravity-runtime.mjs`):** if resuming an existing Antigravity
+    conversation fails before producing output with `INVALID_ARGUMENT` / `INVALID_MEDIA` (including chats already
+    poisoned under `agy` 1.4.8), the adapter now recovers automatically by starting a fresh conversation with Dieter's
+    instructions and a note instead of looping forever on Retry.
+  - **Eliminated `HarnessAgent: sandbox is deprecated` stderr noise (`patches/patch_runtime.py`):** patches `runner.mjs`
+    to pass the already-created `sandboxSession` to `agent.createSession()` instead of the deprecated `sandbox` option on
+    `new HarnessAgent()`.
+  - **Antigravity runtime polish (`patches/antigravity-runtime.mjs`):** omits `--effort` for `agy` 1.5.15 orchestrator
+    models (`gemini-pro-orchestrator*`), accounts for `agy`'s uncached `input_tokens` + `cache_read_tokens` without
+    producing negative `noCacheTokens`, suppresses housekeeping `error_message` steps, and surfaces `AGY_ERROR` details
+    when `agy` exits without a `result` event.
+
+## 0.6.431.50 (2026-11-21)
+
+- **Antigravity models: Gemini 4 Neon, Carbon, Argon, Hydrogen.**
+  - The model catalog (`$DIETER_HOME/harnesses.yaml`, written by the operator before the daemon starts and merged with
+    any further models from `agy models`) now includes `gemini-4-neon-{xhigh,high,medium,low}`,
+    `gemini-4-carbon-{high,medium,low}`, `gemini-4-argon-{high,medium,low}` and
+    `gemini-4-hydrogen-{xhigh,high,medium,low}` alongside `gemini-3.8-flash-{high,medium,low}`,
+    `claude-opus-5-5-{high,medium,low}`, `claude-sonnet-5-5-{high,medium,low}` and `gpt-oss-120b-medium`, each with its
+    context window (`1048576` tokens for Gemini 4) and effort tier.
+  - The Antigravity runtime adapter (`patches/antigravity-runtime.mjs`) omits `--effort` for `-xhigh` and `-max` model
+    IDs (`gemini-4-neon-xhigh`, `gemini-4-hydrogen-xhigh`) as it does for `-low`, `-medium` and `-high`, so `agy` never
+    fails with `--model … conflicts with --effort=…`.
+
 ## 0.6.431.49 (2026-11-07)
 
 - **The page opens on live data.** The web host disconnected Dieter's core from the gateway and the daemon two

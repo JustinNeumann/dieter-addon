@@ -33,7 +33,7 @@ not be root anyway.
 | web host `/opt/web-host/dieter-web-host.jar` (Java 21) | `0.0.0.0:8099` (Ingress port), user `dieter-web`: the add-on's front door. It serves the page (`next/`) and Dieter's core for it (`next/core`, signed in to your gateway, Ingress only) with the add-on's own features, and passes `/api/` (Home Assistant's `/api/ha` and rest_commands, the add-on's features) to the operator, relays the operator's few Home Assistant calls with the add-on's token (`127.0.0.1:8097`) and Home Assistant for conversations with Home Assistant access (`127.0.0.1:8098`); state in `/data/web-host` |
 | operator (same jar, `com.getdieter.operator`) | `127.0.0.1:8096`, user `dieter`: the add-on's API: the daemon and what the options configure (provider tokens, git and gh, Claude Code's note), the board's state and events stream, cards and Home Assistant's side, Dreamfall, Agent instructions, settings, repositories, sign-ins, questions, housekeeping and titles |
 | harness runtime (the daemon's worker scripts + Bun, ≈ 800 MB) | staged by the operator on first start into `/data/dieter/harness-staged/<version>` (sha256-pinned download; the daemon's own download timed out on a Raspberry Pi) and passed as `DIETER_HARNESS_RUNTIME_DIR`; staged runtimes of earlier versions are removed, and the Bun it carries is installed as the daemon's managed Bun (`/data/dieter/runtime/tools/bun/<bun version>`), which Oh My Pi's model discovery would otherwise download the whole archive for |
-| `claude` 2.1.311, `codex` 0.163.0, `agy` 1.4.8 (Antigravity) | `/usr/local/bin`, all pinned by checksum; their configs live under `/data` (HOME) |
+| `claude` 2.1.311, `codex` 0.163.0, `agy` 1.5.15 (Antigravity) | `/usr/local/bin`, all pinned by checksum; their configs live under `/data` (HOME) |
 | `hass-cli` 1.0.0 (HA core REST API), `ha-logs` (HA logs) | `/usr/local/bin`; signed in through the web host's relay with the turn's token in conversations with Home Assistant access, or with the add-on's token for every agent (option `agents_home_assistant`), see below |
 | `vl-convert` 1.9.0 (Vega-Lite/Vega charts to SVG, PNG, PDF; bundled fonts) | `/usr/local/bin`, pinned by checksum; agents render a chart and look at it before they mail it or show it in the chat (Claude Code's note in `/data/.claude/CLAUDE.md` says so; for Codex and Antigravity add it to More → Settings → Agent instructions) |
 | runtime sources of the same build (`/opt/dieter-runtime`, from the fork tag, checksum-verified) | `runner.mjs` + adapters, laid over the archive's `node_modules`; the **Antigravity** adapter is the add-on's own copy (`patches/antigravity-runtime.mjs`, laid over the fork's at image build by `patches/patch_runtime.py`) |
@@ -179,15 +179,15 @@ The harnesses run inside the container, so they need their own credentials:
 
   The add-on installs it in its own home so `agy` finds it there. The Antigravity harness runs one headless
   `agy` per turn with `--dangerously-skip-permissions` (Dieter's allow-all mode), continued with
-  `--conversation`. Default model Gemini 3.8 Flash (High); Gemini 4 Argon, Claude Opus/Sonnet 5.5 and
-  GPT-OSS are selectable. Dieter's host tools (present_content, the background process tools) reach `agy`
+  `--conversation`. Default model Gemini 3.8 Flash (High); Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon,
+  Gemini 4 Hydrogen, Claude Opus/Sonnet 5.5 and GPT-OSS are selectable. Dieter's host tools (present_content, the background process tools) reach `agy`
   as the MCP server `dieter`, which the harness adapter registers in agy's config on the first turn that
   offers them (`agy mcp add dieter …`, kept in `/data/.gemini/config/mcp_config.json`): the stdio proxy
   `antigravity-host-tools.mjs` of the staged runtime forwards calls to the harness worker of the running
   turn and offers no tools outside one. Compaction
   runs agy's own `/compact`. Not available through the CLI: suspend/continue, messages into a running
   turn and image input (attachments are handed over as files). Its quota (`agy --print=/quota`) comes in groups whose models share a
-  weekly and a 5-hour window (Gemini Flash/Pro; Claude and GPT-OSS; Gemini 4 Argon): **More → Usage** shows
+  weekly and a 5-hour window (Gemini Models; Claude and GPT models): **More → Usage** shows
   each window with the models it covers, the model pickers show the share left for each model.
 
 Restart the add-on after changing tokens.
