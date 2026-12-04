@@ -23,6 +23,14 @@ if (argv[0] === "mcp") {
   log({ argv, cwd: process.cwd() });
   process.exit(0);
 }
+if (argv[0] === "models") {
+  log({ argv, cwd: process.cwd() });
+  process.stdout.write(
+    process.env.AGY_MODELS_OUT ||
+      "Fetching available models...\\rgemini-4-neon-high\\tGemini 4 Neon (High)\\ngemini-4-carbon-medium\\tGemini 4 Carbon (Medium)\\ngemini-4-carbon-high\\tGemini 4 Carbon (High)\\n",
+  );
+  process.exit(0);
+}
 const prompt = readFileSync(0, "utf8");
 log({ pid: process.pid, argv, prompt, cwd: process.cwd(), tools: !!process.env.DIETER_AGY_TOOLS_URL });
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
@@ -35,6 +43,11 @@ const step = (su) => out({ event: "step_update", step_update: { conversation_id:
 if (mode === "quota") {
   process.stderr.write('AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","short_error":"error: quota reached for gemini-4-argon. Resets in 3h12m"}\\n');
   out({ event: "result", result: { status: "ERROR", error: "quota reached for gemini-4-argon. Resets in 3h12m" } });
+  process.exit(1);
+}
+if (mode === "invalid-model" && (arg("--model") === "gemini-4-argon-medium" || arg("--model") === "gemini-4-retired-high")) {
+  const bad = arg("--model");
+  process.stderr.write(\`error: invalid model selection (--model "\${bad}" --effort ""): model \${bad} is not recognized as a known model or custom model in settings\\n\`);
   process.exit(1);
 }
 if (mode === "stderr-only-error") {
@@ -438,7 +451,7 @@ test("Antigravity: a quota failure becomes one plain sentence without stderr or 
   assert.ok(error);
   assert.equal(
     error.message,
-    "Antigravity has no quota left for this model (resets in 3h12m). Pick another model (e.g. Gemini 3.8 Flash) or try again later.",
+    "Antigravity has no quota left for this model (resets in 3h12m). Pick another model (e.g. Gemini 4 Carbon) or try again later.",
   );
   assert.equal(error.stack, error.message);
   assert.ok(!/AGY_ERROR/.test(error.message));
@@ -656,4 +669,52 @@ test("Antigravity: HarnessAgent with sandboxSession in createSession emits no sa
     warnings.filter((w) => /sandbox.*deprecated/i.test(w)),
     [],
   );
+});
+
+test("Antigravity: retired model id (gemini-4-argon-medium) falls back to live replacement and retries", async (t) => {
+  const { root, command, calls } = await fixture(t);
+  process.env.AGY_FIXTURE = "invalid-model";
+  const harness = createAntigravity({ command });
+  const session = await harness.doStart({
+    sessionId: "s16",
+    sessionWorkDir: root,
+    permissionMode: "allow-all",
+  });
+  const { events, error } = await runTurn(session, { prompt: "hi", model: "gemini-4-argon-medium" });
+  assert.equal(error, undefined);
+  const text = events
+    .filter((e) => e.type === "text-delta")
+    .map((e) => e.delta)
+    .join("");
+  assert.match(text, /gemini-4-argon-medium/);
+  assert.match(text, /gemini-4-carbon-medium/);
+  assert.match(text, /Hello thereDone\./);
+  const all = await calls();
+  const modelCalls = all.filter((c) => c.argv.includes("--model"));
+  assert.equal(modelCalls.length, 2);
+  assert.equal(modelCalls[0].argv[modelCalls[0].argv.indexOf("--model") + 1], "gemini-4-argon-medium");
+  assert.equal(modelCalls[1].argv[modelCalls[1].argv.indexOf("--model") + 1], "gemini-4-carbon-medium");
+});
+
+test("Antigravity: unknown retired model discovers effort-matched fallback via agy models", async (t) => {
+  const { root, command, calls } = await fixture(t);
+  process.env.AGY_FIXTURE = "invalid-model";
+  const harness = createAntigravity({ command });
+  const session = await harness.doStart({
+    sessionId: "s17",
+    sessionWorkDir: root,
+    permissionMode: "allow-all",
+  });
+  const { events, error } = await runTurn(session, { prompt: "hi", model: "gemini-4-retired-high" });
+  assert.equal(error, undefined);
+  const text = events
+    .filter((e) => e.type === "text-delta")
+    .map((e) => e.delta)
+    .join("");
+  assert.match(text, /gemini-4-carbon-high/);
+  assert.match(text, /Hello thereDone\./);
+  const all = await calls();
+  const modelCalls = all.filter((c) => c.argv.includes("--model"));
+  assert.equal(modelCalls.length, 2);
+  assert.equal(modelCalls[1].argv[modelCalls[1].argv.indexOf("--model") + 1], "gemini-4-carbon-high");
 });

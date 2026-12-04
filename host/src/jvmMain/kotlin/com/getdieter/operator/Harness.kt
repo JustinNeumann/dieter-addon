@@ -154,40 +154,66 @@ class Harness(
         }
         private val AGY_MODEL_LINE = Regex("""^([a-z0-9][a-z0-9._-]*)(?:\t|\s{2,})(.+)$""")
         private val EFFORT_SUFFIX = Regex("""-(low|medium|high|xhigh|max)$""")
+        private val ORCHESTRATOR_MODEL = Regex("""(?:^|-)orchestrator(?:$|-)""", RegexOption.IGNORE_CASE)
 
         /**
-         * The daemon's harness catalog (`$DIETER_HOME/harnesses.yaml`), with the bundled Antigravity model list plus any
-         * new models discovered from `agy models` (whose non-TTY output uses a single tab between ID and name, which the
-         * pinned daemon's `\s{2,}` pattern does not match).
+         * The daemon's harness catalog (`$DIETER_HOME/harnesses.yaml`). When `agy models` succeeds and yields live
+         * models (whose non-TTY output uses a single tab between ID and name, which the pinned daemon's `\s{2,}`
+         * pattern does not match), the Antigravity `models:` list is replaced with those live models so retired IDs
+         * (e.g. `gemini-4-argon-*`) disappear automatically and `defaultModel` always points to an available model.
+         * Without live output (offline / not yet signed in), the bundled static catalog is used as fallback.
          */
         fun catalogYaml(agyModels: String? = null): String {
             val base = CATALOG_YAML.trimEnd() + "\n"
             if (agyModels.isNullOrBlank()) return base
-            val known = Regex("""^\s*-\s+id:\s+(\S+)\s*$""", RegexOption.MULTILINE)
-                .findAll(base).map { it.groupValues[1] }.toMutableSet()
-            val extra = StringBuilder()
+            val discovered = linkedMapOf<String, String>()
             for (raw in agyModels.lineSequence()) {
                 val line = raw.substringAfterLast('\r').trim()
                 val match = AGY_MODEL_LINE.matchEntire(line) ?: continue
                 val id = match.groupValues[1].trim()
                 val name = match.groupValues[2].trim().replace("\"", "\\\"")
-                if (id.isEmpty() || name.isEmpty() || !known.add(id)) continue
+                if (id.isNotEmpty() && name.isNotEmpty()) discovered.putIfAbsent(id, name)
+            }
+            if (discovered.isEmpty()) return base
+            val sectionIdx = base.indexOf("  - id: antigravity\n")
+            if (sectionIdx < 0) return base
+            val modelsMarker = "\n    models:\n"
+            val modelsIdx = base.indexOf(modelsMarker, sectionIdx)
+            if (modelsIdx < 0) return base
+
+            var header = base.substring(0, modelsIdx + modelsMarker.length)
+            val antigravityHeader = header.substring(sectionIdx)
+            val defaultMatch = Regex("""(\n    defaultModel:\s+)(\S+)""").find(antigravityHeader)
+            if (defaultMatch != null && defaultMatch.groupValues[2] !in discovered) {
+                val preferredDefault = listOf("gemini-4-carbon-medium", "gemini-4-carbon-high", "gemini-4-neon-medium", "gemini-4-neon-high")
+                    .firstOrNull { it in discovered }
+                    ?: discovered.keys.firstOrNull { it.startsWith("gemini-4-") && !ORCHESTRATOR_MODEL.containsMatchIn(it) }
+                    ?: discovered.keys.first()
+                val updatedSection = antigravityHeader.replaceRange(
+                    defaultMatch.range,
+                    "${defaultMatch.groupValues[1]}$preferredDefault",
+                )
+                header = header.substring(0, sectionIdx) + updatedSection
+            }
+
+            val rendered = StringBuilder(header)
+            for ((id, name) in discovered) {
                 val ctx = when {
                     id.startsWith("gemini-") -> 1048576
                     id.startsWith("claude-") -> 200000
                     id.startsWith("gpt-oss-") -> 131072
                     else -> 0
                 }
-                val effort = EFFORT_SUFFIX.find(id)?.groupValues?.get(1)
-                extra.append("      - id: $id\n")
-                extra.append("        name: \"$name\"\n")
-                if (ctx > 0) extra.append("        contextWindow: $ctx\n")
+                val effort = if (ORCHESTRATOR_MODEL.containsMatchIn(id)) null else EFFORT_SUFFIX.find(id)?.groupValues?.get(1)
+                rendered.append("      - id: $id\n")
+                rendered.append("        name: \"$name\"\n")
+                if (ctx > 0) rendered.append("        contextWindow: $ctx\n")
                 if (effort != null) {
-                    extra.append("        defaultEffort: $effort\n")
-                    extra.append("        efforts: [$effort]\n")
+                    rendered.append("        defaultEffort: $effort\n")
+                    rendered.append("        efforts: [$effort]\n")
                 }
             }
-            return if (extra.isEmpty()) base else base + extra.toString()
+            return rendered.toString()
         }
 
         fun writeCatalog(home: File, agyModels: String? = null, userHome: File? = null) {
