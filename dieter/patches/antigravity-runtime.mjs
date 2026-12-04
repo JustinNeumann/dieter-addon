@@ -26,7 +26,7 @@ import { raiseOomScoreAdj } from "./turn-resilience.mjs";
 // Turn suspension, history reads, mid-turn messages and image input are not available
 // through the CLI (images reach the agent as files, see local-attachments.mjs).
 //
-// Observed stream (agy 1.5.15):
+// Observed stream (agy 1.5.24):
 //   {"event":"init","conversation_id":…,"init":{"cwd":…,"model":…,"tools":[…],"permission_mode":…}}
 //   {"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"…"}}
 //   {"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","usage":{…}}}
@@ -43,7 +43,23 @@ export const HOST_TOOLS_SERVER = "dieter";
 const HOST_TOOLS_PROXY = fileURLToPath(new URL("./antigravity-host-tools.mjs", import.meta.url));
 const CONVERSATION_LOST = Symbol("conversation-lost");
 const CONVERSATION_CORRUPTED = Symbol("conversation-corrupted");
+const INVALID_MODEL = Symbol("invalid-model");
 const hostSchemaPath = new RegExp(`/antigravity-cli/mcp/${HOST_TOOLS_SERVER}/[^/]+\\.json$`);
+
+// Retired Antigravity model IDs mapped to their closest current replacement so existing chats and
+// retries recover automatically if Google retires a model tier.
+const RETIRED_MODEL_FALLBACKS = new Map([
+  ["gemini-4-argon-high", "gemini-4-carbon-high"],
+  ["gemini-4-argon-medium", "gemini-4-carbon-medium"],
+  ["gemini-4-argon-low", "gemini-4-carbon-low"],
+  ["gemini-4-argon", "gemini-4-carbon-medium"],
+  ["gemini-3.8-flash-high", "gemini-4-carbon-high"],
+  ["gemini-3.8-flash-medium", "gemini-4-carbon-medium"],
+  ["gemini-3.8-flash-low", "gemini-4-carbon-low"],
+  ["gemini-3.8-flash", "gemini-4-carbon-medium"],
+  ["gpt-oss-120b-medium", "gemini-4-carbon-medium"],
+]);
+const AGY_MODEL_LINE = /^([a-z0-9][a-z0-9._-]*)(?:\t|\s{2,})(.+)$/;
 
 // `agy mcp add` of the proxy, once per process; resolves with a problem description when it failed.
 let hostToolsRegistration;
@@ -100,6 +116,75 @@ function isCorruptedConversationError(resultError, info) {
   return false;
 }
 
+// Invalid-model errors when a conversation or turn requests a model ID that agy no longer
+// recognizes (e.g. a retired model like gemini-4-argon-medium).
+function isInvalidModelError(resultError, stderrText, info) {
+  const combined = `${resultError || ""}\n${info?.short_error || ""}\n${stderrText || ""}`;
+  return /invalid model selection|is not recognized as a known model/i.test(combined);
+}
+
+// Query `agy models` with a short timeout to discover currently live model IDs.
+function listLiveModels(command, env) {
+  return new Promise((resolve) => {
+    const child = spawn(command, ["models"], { env, stdio: ["ignore", "pipe", "ignore"] });
+    const chunks = [];
+    let settled = false;
+    const finish = (ids) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ids);
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // already exited
+      }
+      finish([]);
+    }, 10_000);
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => chunks.push(chunk));
+    child.on("error", () => finish([]));
+    child.on("close", (code) => {
+      if (code !== 0) return finish([]);
+      const ids = [];
+      for (const raw of chunks.join("").split("\n")) {
+        const line = raw.split("\r").pop().trim();
+        const match = line.match(AGY_MODEL_LINE);
+        if (match) ids.push(match[1].trim());
+      }
+      finish(ids);
+    });
+  });
+}
+
+async function resolveFallbackModel(requestedModel, command, env) {
+  const mapped = requestedModel ? RETIRED_MODEL_FALLBACKS.get(requestedModel) : undefined;
+  const live = await listLiveModels(command, env);
+  if (mapped && (live.length === 0 || live.includes(mapped))) return mapped;
+  if (live.length > 0) {
+    const effortSuffix = requestedModel?.match(/-(low|medium|high|xhigh|max)$/)?.[0];
+    const preferred = [
+      effortSuffix ? `gemini-4-carbon${effortSuffix}` : undefined,
+      "gemini-4-carbon-medium",
+      "gemini-4-carbon-high",
+      "gemini-4-neon-medium",
+      "gemini-4-neon-high",
+    ].filter(Boolean);
+    for (const candidate of preferred) {
+      if (candidate !== requestedModel && live.includes(candidate)) return candidate;
+    }
+    const nonOrchestrator = live.find(
+      (id) => id !== requestedModel && !/(?:^|-)orchestrator(?:$|-)/i.test(id),
+    );
+    if (nonOrchestrator) return nonOrchestrator;
+    const any = live.find((id) => id !== requestedModel);
+    if (any) return any;
+  }
+  return mapped && mapped !== requestedModel ? mapped : undefined;
+}
+
 // agy prints a structured `AGY_ERROR: {...}` line on stderr when a run fails. Turn it into one
 // sentence for the conversation; the raw diagnostics stay out of the user-visible text.
 function describeFailure(resultError, stderrText, fallback = "") {
@@ -108,7 +193,7 @@ function describeFailure(resultError, stderrText, fallback = "") {
   const resets = text.match(/Resets in ([0-9hms]+)/)?.[1];
   const status = info?.status || "";
   if (status === "RESOURCE_EXHAUSTED" || /quota reached/i.test(text)) {
-    return `Antigravity has no quota left for this model${resets ? ` (resets in ${resets})` : ""}. Pick another model (e.g. Gemini 3.8 Flash) or try again later.`;
+    return `Antigravity has no quota left for this model${resets ? ` (resets in ${resets})` : ""}. Pick another model (e.g. Gemini 4 Carbon) or try again later.`;
   }
   if (
     status === "UNAUTHENTICATED" ||
@@ -270,15 +355,15 @@ export function createAntigravity(settings = {}) {
             delete env.DIETER_AGY_TOOLS_URL;
             delete env.DIETER_AGY_TOOLS_TOKEN;
           }
-          const run = (resumeConversation) => {
+          const run = (resumeConversation, modelId = turn.model, allowModelFallback = false) => {
             const args = ["--output-format", "stream-json"];
-            if (turn.model) args.push("--model", turn.model);
-            // agy model ids carry their reasoning level (gemini-4-neon-xhigh, gemini-3.8-flash-high, claude-opus-5-5-low, …)
+            if (modelId) args.push("--model", modelId);
+            // agy model ids carry their reasoning level (gemini-4-neon-xhigh, gemini-4-carbon-medium, claude-opus-5-5-low, …)
             // or are orchestrator models (gemini-pro-orchestrator-neon, …), and agy rejects --effort for both.
             if (
               effort &&
-              !/-(low|medium|high|xhigh|max)$/.test(turn.model || "") &&
-              !/(?:^|-)orchestrator(?:$|-)/i.test(turn.model || "")
+              !/-(low|medium|high|xhigh|max)$/.test(modelId || "") &&
+              !/(?:^|-)orchestrator(?:$|-)/i.test(modelId || "")
             )
               args.push("--effort", effort);
             if (resumeConversation) args.push("--conversation", resumeConversation);
@@ -298,11 +383,28 @@ export function createAntigravity(settings = {}) {
               current,
               hostTurn,
               expectConversation: resumeConversation,
+              allowModelFallback,
             });
           };
           const done = (async () => {
             try {
-              const outcome = await run(state.conversationId);
+              let activeModel = turn.model;
+              let outcome = await run(state.conversationId, activeModel, Boolean(activeModel));
+              if (outcome === INVALID_MODEL) {
+                const fallbackModel = await resolveFallbackModel(activeModel, command, env);
+                if (!fallbackModel) {
+                  throw turnError(
+                    `Antigravity: model "${activeModel}" is no longer available and no fallback model was found. Pick a current model (e.g. Gemini 4 Carbon) and retry.`,
+                  );
+                }
+                const id = "antigravity-model-fallback";
+                const note = `_Antigravity no longer recognizes model \`${activeModel}\`; continuing this turn with \`${fallbackModel}\`._\n\n`;
+                turn.emit({ type: "text-start", id });
+                turn.emit({ type: "text-delta", id, delta: note });
+                turn.emit({ type: "text-end", id });
+                activeModel = fallbackModel;
+                outcome = await run(state.conversationId, activeModel, false);
+              }
               if (outcome !== CONVERSATION_LOST && outcome !== CONVERSATION_CORRUPTED) return;
               // agy no longer has the stored conversation (or rejected its stored history as corrupted):
               // say so and start a fresh one with Dieter's instructions.
@@ -319,7 +421,7 @@ export function createAntigravity(settings = {}) {
               turn.emit({ type: "text-start", id });
               turn.emit({ type: "text-delta", id, delta: note });
               turn.emit({ type: "text-end", id });
-              await run(null);
+              await run(null, activeModel, false);
             } finally {
               current.child = undefined;
               hostTurn?.close();
@@ -575,6 +677,7 @@ function runTurn({
   current,
   hostTurn,
   expectConversation,
+  allowModelFallback = false,
 }) {
   const child = spawn(command, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
   if (child.pid) raiseOomScoreAdj(600, child.pid);
@@ -776,6 +879,15 @@ function runTurn({
       if (conversationLost) {
         state.conversationId = null;
         return resolve(CONVERSATION_LOST);
+      }
+      if (
+        allowModelFallback &&
+        !emitted &&
+        (!result || result.status !== "SUCCESS") &&
+        isInvalidModelError(result?.error, stderrText, agyError)
+      ) {
+        closeParts();
+        return resolve(INVALID_MODEL);
       }
       if (
         expectConversation &&

@@ -240,7 +240,7 @@ harnesses:
         level: lifecycle
       - id: task-plan
         level: host-tool
-    defaultModel: gemini-3.8-flash-high
+    defaultModel: gemini-4-carbon-medium
     effort:
       label: Effort
       options:
@@ -290,21 +290,6 @@ harnesses:
         contextWindow: 1048576
         defaultEffort: low
         efforts: [low]
-      - id: gemini-4-argon-high
-        name: Gemini 4 Argon (High)
-        contextWindow: 1048576
-        defaultEffort: high
-        efforts: [high]
-      - id: gemini-4-argon-medium
-        name: Gemini 4 Argon (Medium)
-        contextWindow: 1048576
-        defaultEffort: medium
-        efforts: [medium]
-      - id: gemini-4-argon-low
-        name: Gemini 4 Argon (Low)
-        contextWindow: 1048576
-        defaultEffort: low
-        efforts: [low]
       - id: gemini-4-hydrogen-xhigh
         name: Gemini 4 Hydrogen (XHigh)
         contextWindow: 1048576
@@ -325,21 +310,15 @@ harnesses:
         contextWindow: 1048576
         defaultEffort: low
         efforts: [low]
-      - id: gemini-3.8-flash-high
-        name: Gemini 3.8 Flash (High)
+      - id: gemini-pro-orchestrator-neon
+        name: Orchestrator (Neon)
         contextWindow: 1048576
-        defaultEffort: high
-        efforts: [high]
-      - id: gemini-3.8-flash-medium
-        name: Gemini 3.8 Flash (Medium)
+      - id: gemini-pro-orchestrator
+        name: Orchestrator (Carbon)
         contextWindow: 1048576
-        defaultEffort: medium
-        efforts: [medium]
-      - id: gemini-3.8-flash-low
-        name: Gemini 3.8 Flash (Low)
+      - id: gemini-pro-orchestrator-argon
+        name: Orchestrator (Argon)
         contextWindow: 1048576
-        defaultEffort: low
-        efforts: [low]
       - id: claude-opus-5-5-high
         name: Claude Opus 5.5 (High)
         contextWindow: 200000
@@ -370,8 +349,3 @@ harnesses:
         contextWindow: 200000
         defaultEffort: low
         efforts: [low]
-      - id: gpt-oss-120b-medium
-        name: GPT-OSS 120B (Medium)
-        contextWindow: 131072
-        defaultEffort: medium
-        efforts: [medium]

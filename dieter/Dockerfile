@@ -46,18 +46,18 @@ RUN set -eu; \
 # Codex (npm) and Google's Antigravity CLI (`agy`). HOME is /data at runtime, so their configs persist.
 # Antigravity is pinned to one release: URL and SHA512 are what the installer's manifests
 # (https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_{arm64,amd64}.json)
-# listed on 2026-11-23; the installer (antigravity.google/cli/install.sh) would always take the latest.
+# listed on 2026-12-04; the installer (antigravity.google/cli/install.sh) would always take the latest.
 # Its post-install step (`agy install`) only edits shell profiles for PATH and is not needed here.
 ARG CLAUDE_VERSION=2.1.311
 ARG CODEX_VERSION=0.163.0
-ARG AGY_VERSION=1.5.15
-ARG AGY_BUILD=5514532022517760
+ARG AGY_VERSION=1.5.24
+ARG AGY_BUILD=5270640559783936
 RUN set -eu; \
     case "${BUILD_ARCH}" in \
       aarch64) C=linux-arm64; CSHA=2e2496c9a8065df93acb0fca2d341f59a6b8777649b2e025ab8c9bcd5eef61f3; \
-               A=linux-arm/cli_linux_arm64; ASHA=d64ad759781b50dfacfa7d9826c0ad469959d01bdf5a170acd4c83472eba31c677baf0052ac8ab48eef40f0d3f0e26057e752aabd24331c79f4c881d4b872125 ;; \
+               A=linux-arm/cli_linux_arm64; ASHA=5349ccec3d7bafc36cbdd06237a190717c24df57288cbcc26636fec4b9d2f366ff7337cc1c64c50e028ad251de2a48e1b83baaa0682fba7921e5e3149936186c ;; \
       amd64)   C=linux-x64;   CSHA=86dc1fcc69498159eaf15f446613e847010f9036bfbbdffd4c49350be8489ada; \
-               A=linux-x64/cli_linux_x64;   ASHA=af3f0be58b8475940d79f9abea19e762ecc3d265ea9f56cff8dd805e27ba299b44a305a79504a7ffe6ebdfa29a294c56edc4caed1875990bfaf2fef1508ec8b0 ;; \
+               A=linux-x64/cli_linux_x64;   ASHA=00366289579d1e30e65a8b98ffff59ede938f3c2faf0b216701e2c78f0e9b71406026a93fced86aec98746e52f4c509cf7f5a2a96831d0441de1f34da1e20fe4 ;; \
     esac; \
     curl -fsSL -o /usr/local/bin/claude "https://downloads.claude.ai/claude-code-releases/${CLAUDE_VERSION}/${C}/claude"; \
     echo "${CSHA}  /usr/local/bin/claude" | sha256sum -c -; chmod 755 /usr/local/bin/claude; \

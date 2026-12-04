@@ -2,6 +2,22 @@
 
 Version = bundled Dieter release + add-on revision (`0.6.429.1` = Dieter 0.6.429, add-on revision 1).
 
+## 0.6.431.52 (2026-12-04)
+
+- **Fix: Antigravity retired models (`gemini-4-argon-*`, `gemini-3.8-flash-*`, `gpt-oss-120b-medium`), live catalog pruning, and CLI 1.5.24.**
+  - **Retired-model recovery (`patches/antigravity-runtime.mjs`):** if an existing chat or Retry submits a retired
+    Antigravity model ID (e.g. `gemini-4-argon-medium`, which `agy` rejects with `invalid model selection: model … is
+    not recognized as a known model or custom model in settings`), the adapter now maps it to its live replacement
+    (`gemini-4-carbon-medium` / live `agy models` fallback), posts a brief note, and retries automatically instead of
+    failing the turn.
+  - **Live Antigravity catalog pruning (`Harness.catalogYaml`):** when `agy models` succeeds at startup, the
+    Antigravity `models:` list in `$DIETER_HOME/harnesses.yaml` now reflects the live output (removing retired models
+    instead of keeping stale bundled IDs forever) and updates `defaultModel` if the bundled default is no longer live.
+  - **Updated static offline catalog (`operator/harnesses.yaml`):** removed retired `gemini-4-argon-*`,
+    `gemini-3.8-flash-*` and `gpt-oss-120b-medium`, switched `defaultModel` to `gemini-4-carbon-medium`, and added the
+    orchestrator models (`gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`, `gemini-pro-orchestrator-argon`).
+  - **Antigravity CLI updated from 1.5.15 to 1.5.24** (SHA512-verified for arm64 and amd64).
+
 ## 0.6.431.51 (2026-11-23)
 
 - **Fix: Antigravity harness corrupted-media recovery, CLI 1.5.15, and HarnessAgent sandbox deprecation.**
