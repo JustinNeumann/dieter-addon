@@ -85,6 +85,66 @@ cosign verify-blob --bundle SHA256SUMS.sigstore.json SHA256SUMS --certificate-oi
 Weekly check of upstream `dbpprt/dieter` for changes to the daemon CLI, daemon API/env, harness runtime
 and release artifacts that affect the add-on (a scheduled task).
 
+- **2026-12-07**, screened through upstream **v0.7.465** (`08553036`, latest GitHub release; also **v0.7.463**
+  `ec2ab5e2` and **v0.7.464** `f05d3096`) and main (`f48d9c0d`), from main `f4959af1` (the screen of 2026-11-30):
+  7 commits. Relevant ones:
+  - Per-account native model lists and account-grouped model picker (`f05d3096` v0.7.464, #249): each machine probes
+    every signed-in provider account's live model list alongside usage probes (Claude Code `usage-claude.mjs --models`
+    calling SDK `supportedModels()`, Codex `model/list`, and Oh My Pi intersecting its accounts' models with its offline
+    catalog in `internal/harness/omp_catalog.go` using `ompNativeVariant()` in `internal/harness/bun.go`), cached
+    machine-locally in `DIETER_HOME/provider-accounts/<id>/models.json` (at most hourly and after sign-in).
+    `api/proto/dieter/v1/settings.proto` adds `Harness.account_models` (`HarnessAccountModels`) and
+    `HarnessModel.{description,older,no_effort}`; `api/proto/dieter/client/v1/client.proto` adds
+    `AgentControlsState.{model_groups,advisor_groups,advisor_model,advisor_account_id,advisor_label,advisor_enabled}`,
+    `AgentModelGroup`, `AgentChoice.{model_account,advisor}` (`AgentModelChoice`) and `AgentPickerItem.detail`. Turn
+    admission (`internal/engine/turn_account_models.go`, `turn_admission.go`) refuses models or efforts the selected
+    account does not offer and ignores effort on `no_effort` models (`ResolveEffort`). `harnesses.yaml` changes OMP's
+    `advisor_model` option from `type: enum` with fixed `choices` to `type: string`. CLI adds
+    `dieter provider models ACCOUNT [--refresh]` (`internal/cli/rpc_models.go`, `rpc_provider.go`) and extends
+    `dieter harness list [--account ID|LABEL]` to print per-account models in table output and include `accountModels`
+    in `json`/`jsonl`.
+  - Memory dream batch limit and tool-error host-call refusals (`ec2ab5e2` v0.7.463, #250): raises the daemon's
+    `memory_apply` host-call payload limit (`internal/harness/memory.go`) from 32 KiB to 1 MiB (keeping 32 KiB for
+    `memory_recall` and `memory_save`) and answers well-formed oversized or unknown memory and code-review
+    (`internal/harness/code_review.go`) host calls as tool errors so the turn can recover instead of aborting.
+  - Multiline Claude sign-in link parsing (`08553036` v0.7.465, #254): updates `manualURL` in
+    `internal/engine/accounts/exec_claude.go` from `visit: (https://\S+)` to `visit:\s+(https://\S+)\s` so Claude Code
+    2.1.332's next-line sign-in link matches and mid-URL pipe reads cannot truncate it.
+  - Harness worker `EPERM` process-group probe handling (`1f9467fa`, #256): in
+    `internal/harness/runtime/local-sandbox.mjs`, `treeAlive()` treats `EPERM` from `process.kill(-child.pid, 0)` as
+    alive (preserving the child exit status instead of throwing in the `exit` listener) and the `abortSignal` listener
+    catches `kill()` rejections (`void kill().catch(() => {})`) so best-effort abort cleanup cannot crash the worker.
+  - Apps (Kotlin, `f05d3096` v0.7.464): `core/selection/ModelGroups.kt` and updates to `AgentControls.kt`,
+    `Selections.kt`, `CreationCommands.kt`, `ProviderReadiness.kt`, `OmpAccounts.kt`, `MemoryForm.kt` and
+    `ReviewerForm.kt`; UI adds `GroupedPickerRow` (`mobile/design/Controls.kt`), merges account and model selection into
+    one account-grouped Model picker with an "Older models" fold (`mobile/creation/AgentSettings.kt`, also used for
+    OMP's Advisor), updates `Composer.kt` (`agentChipLabel` shows the account only when multiple account groups exist)
+    and `SchedulesScreen.kt` (`choice.model_account != null`). macOS copy-title button (`f48d9c0d`, #257) and release
+    notes (`bb96a089`, `3746f88b`) noted only.
+  - Release assets and gateway compatibility: v0.7.463, v0.7.464 and v0.7.465 keep the same 19 asset names
+    (`SHA256SUMS` + sigstore bundle). `deploy/gateway/compatibility-policy.json` remains at `0.7.449`.
+
+  Nothing to adapt with what is pinned (`0.6.431-antigravity.11`, submodule `b1ce51fb`). The fork has no release newer
+  than `antigravity.11` and `web-addon` has not moved. The add-on's `ClaudeLogin.kt` (still running pinned `claude`
+  2.1.311) already accepts a next-line sign-in link without requiring `visit:` on the same line (though unlike `#254` it
+  matches `claude.com` only without waiting for trailing whitespace). The `ProjectEditor.kt` override is unchanged
+  upstream (`b15b3a7e…`), and no new Kotlin `expect` declarations were added in this range. The pinned runtime sources
+  still match `RUNTIME_SOURCES_SHA`, and `patch_runtime.py` applies cleanly to them. Follow-ups:
+  - `fork-release` needs upstream **v0.7.465** (`08553036`) or main (`f48d9c0d`) merged, then tag
+    `v0.7.465-antigravity.12`. All `patch_runtime.py` anchors in `local-sandbox.mjs` (3/3, unaffected by `1f9467fa`) and
+    `runner.mjs` (except the fork-only `host-questions.mjs` import and the two `sandboxSession` patches to drop past
+    `071f756f`, as noted on 2026-11-30) still match `f48d9c0d` once. Expect the merge conflicts noted on 2026-11-30 and
+    2026-11-16 plus `api/proto/dieter/client/v1/client.proto`, `internal/cli/commands.go` and
+    `internal/harness/discovery.go` (alongside `harnesses.yaml` and `harness_test.go`). On the daemon bump, check
+    `Board.kt`'s `normHarness` (which currently falls back to harness `efforts` when `models[].efforts` is empty and
+    does not yet read `accountModels` or `noEffort`; Antigravity itself has no provider account so it continues to use
+    `Harness.models` from `$DIETER_HOME/harnesses.yaml`) and `host/src/jvmMain/resources/operator/harnesses.yaml`
+    (`omp`'s `advisor_model` option changes to `type: string`), and decide whether to replace `ClaudeLogin.kt` with
+    `dieter provider login` (or harden its link regex for `claude.ai` and trailing whitespace if kept with newer `claude`
+    CLIs).
+  - Moving the submodule (`web-addon` <- `f48d9c0d`, together with the daemon bump) needs the items listed on
+    2026-11-30, 2026-11-23 and 2026-11-16; `f05d3096` adds no new `expect` declarations and keeps `DemoData.kt`'s
+    `AgentPickerItem` / `AgentControlsState` call sites source-compatible (defaulted new fields).
 - **2026-11-30**, screened through upstream **v0.7.462** (`a762d88b`, latest GitHub release; also **v0.7.453**–**v0.7.461**)
   and main (`f4959af1`), from main `526f3387` (the screen of 2026-11-23): 24 commits. Relevant ones:
   - Agent memory across machines (`a1591bef` v0.7.458, #241) and built-in MiniLM vector embeddings (`98d38338` v0.7.461,
