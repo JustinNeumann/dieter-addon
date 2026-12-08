@@ -27,6 +27,8 @@ class Questions(private val now: () -> Long = System::currentTimeMillis) {
     }
 
     private val questions = linkedMapOf<String, Question>()
+    private var cachedPending: JsonArray = EMPTY_ARRAY
+    private var pendingDirty = false
 
     /** {id, session, input}: the worker's question, its tool call id as id and the card as session; {ok, token}. */
     @Synchronized
@@ -41,6 +43,7 @@ class Questions(private val now: () -> Long = System::currentTimeMillis) {
         questions[id]?.let { if (now() - it.created <= TTL_MS) throw Conflict("question $id is already registered") }
         val token = ByteArray(24).also(RANDOM::nextBytes).let { java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(it) }
         questions[id] = Question(id, session, input, ZonedDateTime.now().format(STAMP), now(), token)
+        pendingDirty = true
         val first = ((input["questions"] as JsonArray).firstOrNull() as? JsonObject)?.text("question").orEmpty()
         Log.line("question $id: $session asks: ${first.take(80)}")
         return buildJsonObject {
@@ -64,6 +67,7 @@ class Questions(private val now: () -> Long = System::currentTimeMillis) {
         val q = questions[id] ?: throw BadRequest("no such question (the agent may have moved on)")
         if (q.output != null) throw BadRequest("already answered")
         q.output = output
+        pendingDirty = true
         Log.line("question $id: $action")
         return buildJsonObject { put("ok", true) }
     }
@@ -76,29 +80,48 @@ class Questions(private val now: () -> Long = System::currentTimeMillis) {
         if (!java.security.MessageDigest.isEqual(q.token.toByteArray(), token.toByteArray())) return null
         val output = q.output ?: return buildJsonObject { put("done", false) }
         questions.remove(id)
+        pendingDirty = true
         return buildJsonObject {
             put("done", true)
             put("output", output)
         }
     }
 
+    /** The pending questions array, reused across calls when nothing was registered, answered or expired. */
+    @Synchronized
+    fun pendingList(): JsonArray {
+        if (questions.isEmpty()) {
+            pendingDirty = false
+            cachedPending = EMPTY_ARRAY
+            return EMPTY_ARRAY
+        }
+        val now = now()
+        val expired = questions.values.removeIf { now - it.created > TTL_MS }
+        if (expired || pendingDirty) {
+            pendingDirty = false
+            cachedPending = if (questions.isEmpty()) {
+                EMPTY_ARRAY
+            } else {
+                JsonArray(
+                    questions.values.filter { it.output == null }.map { q ->
+                        buildJsonObject {
+                            put("id", q.id)
+                            put("session", q.session)
+                            put("input", q.input)
+                            put("created_at", q.createdAt)
+                        }
+                    },
+                )
+            }
+        }
+        return cachedPending
+    }
+
     /** {questions: [{id, session, input, created_at}]}: the ones still waiting for the person. */
     @Synchronized
     fun pending(): JsonObject {
-        val now = now()
-        questions.values.removeIf { now - it.created > TTL_MS }
-        return buildJsonObject {
-            putJsonArray("questions") {
-                questions.values.filter { it.output == null }.forEach { q ->
-                    add(buildJsonObject {
-                        put("id", q.id)
-                        put("session", q.session)
-                        put("input", q.input)
-                        put("created_at", q.createdAt)
-                    })
-                }
-            }
-        }
+        val list = pendingList()
+        return if (list === EMPTY_ARRAY) EMPTY_PENDING else buildJsonObject { put("questions", list) }
     }
 
     /** One answer: the chosen option ids (strings or whole numbers) and a free-form text (≤ 4000 characters); null when it holds neither. */
@@ -124,6 +147,8 @@ class Questions(private val now: () -> Long = System::currentTimeMillis) {
         private val RANDOM = java.security.SecureRandom()
         const val TTL_MS = 24 * 3600 * 1000L
         private val STAMP = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ssZ")
+        private val EMPTY_ARRAY = JsonArray(emptyList())
+        private val EMPTY_PENDING = JsonObject(mapOf("questions" to EMPTY_ARRAY))
     }
 }
 

@@ -234,11 +234,12 @@ fun routes(
     fun afterRestart(probe: Boolean) {
         if (board == null) return
         if (probe) live.usage?.forget()
+        board.forgetHarnesses()
         Thread.ofVirtual().start {
             Thread.sleep(3000)
             Board.waitHealthy(dieter, 180_000)
             projects.adoptExisting()
-            board.pollSlow()
+            board.pollSlow(refreshHarnesses = true)
             board.refresh()
         }
     }
@@ -313,6 +314,7 @@ fun routes(
         .post("daemon/restart") {
             // after a Claude sign-in or a gateway enrollment (the bridge): the daemon starts again with them
             val restarted = (daemon ?: throw BadRequest("the daemon is supervised in the add-on only")).restart()
+            if (restarted) board?.forgetHarnesses()
             buildJsonObject { put("ok", true); put("restarted", restarted) }
         }
     if (live != null) {

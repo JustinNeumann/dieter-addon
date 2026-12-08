@@ -8,7 +8,9 @@ import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotSame
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration
 import kotlinx.serialization.json.Json
@@ -363,5 +365,256 @@ class BoardTest {
         assertEquals(listed, show)
         assertEquals(JsonNull, Board.normCard(obj("""{"id": "c_2"}"""))["tokens"])
         assertEquals("(ohne Titel)", Board.normCard(obj("""{"id": "c_2"}""")).field("title"))
+    }
+
+    // ------------------------------------------------------------------ idle CPU & caching optimizations
+
+    @Test
+    fun pollSlowCachesHarnessListUntilTtlOrInvalidation() {
+        var nowMs = 1_000_000L
+        var cpu = 10.0
+        var harnessVersion = 1
+        var failHarness = false
+        val slowCli = object : Dieter {
+            val calls = CopyOnWriteArrayList<List<String>>()
+            override fun run(args: List<String>, timeout: Duration): JsonElement? {
+                calls += args
+                return when (args.take(2)) {
+                    listOf("status", "--format") -> obj("""{"health": {"status": "ok"}}""")
+                    listOf("project", "list") -> obj("""{"projects": []}""")
+                    listOf("board", "list") -> obj("""{"boards": []}""")
+                    listOf("chat", "list") -> JsonArray(emptyList())
+                    listOf("machine", "info") -> obj("""{"hostname": "pi", "cpuUsagePercent": $cpu, "collectedAt": "t$nowMs"}""")
+                    listOf("quota", "list") -> obj("""{"groups": []}""")
+                    listOf("machine", "list") -> obj("""{"daemons": [{"id": "d_here", "name": "pi", "online": true}]}""")
+                    listOf("harness", "list") -> {
+                        if (failHarness) throw CliError("dieter harness list: timeout")
+                        obj("""{"harnesses": [{"id": "antigravity", "name": "Antigravity v$harnessVersion", "defaultModel": "m1", "models": [{"id": "m1", "name": "Model $harnessVersion"}]}]}""")
+                    }
+                    else -> throw IllegalStateException("unexpected $args")
+                }
+            }
+            fun harnessCalls() = calls.count { it.take(2) == listOf("harness", "list") }
+        }
+        val b = Board(slowCli, home, addon = false, now = { nowMs })
+        b.pollFast()
+        b.pollSlow()
+        assertEquals(1, slowCli.harnessCalls(), "initial slow poll fetches harnesses")
+        assertEquals("Antigravity v1", b.snapshot().second.objs("harnesses").single().field("name"))
+
+        // 60 s later: slow poll refreshes machine/quota/machines, NOT harness list
+        nowMs += 60_000L
+        cpu = 12.5
+        harnessVersion = 2
+        b.pollSlow()
+        assertEquals(1, slowCli.harnessCalls(), "harness list is cached across 60 s slow polls")
+        assertEquals("12.5", b.snapshot().second.obj("machine")!!.field("cpu_percent"))
+        assertEquals("Antigravity v1", b.snapshot().second.objs("harnesses").single().field("name"))
+
+        // After HARNESS_TTL_MS: periodic refresh runs once
+        nowMs += Board.HARNESS_TTL_MS
+        b.pollSlow()
+        assertEquals(2, slowCli.harnessCalls(), "harness list refreshes after TTL")
+        assertEquals("Antigravity v2", b.snapshot().second.objs("harnesses").single().field("name"))
+
+        // Explicit invalidation (e.g. auth change / daemon restart) refreshes on next slow poll
+        harnessVersion = 3
+        b.forgetHarnesses()
+        nowMs += 1_000L
+        b.pollSlow()
+        assertEquals(3, slowCli.harnessCalls(), "forgetHarnesses triggers reload")
+        assertEquals("Antigravity v3", b.snapshot().second.objs("harnesses").single().field("name"))
+
+        // Explicit refreshHarnesses = true refreshes immediately
+        harnessVersion = 4
+        b.pollSlow(refreshHarnesses = true)
+        assertEquals(4, slowCli.harnessCalls(), "refreshHarnesses=true forces reload")
+        assertEquals("Antigravity v4", b.snapshot().second.objs("harnesses").single().field("name"))
+
+        // Periodic TTL failure keeps cached catalog and backs off instead of retrying every 60 s
+        nowMs += Board.HARNESS_TTL_MS
+        failHarness = true
+        b.pollSlow()
+        assertEquals(5, slowCli.harnessCalls())
+        assertEquals("Antigravity v4", b.snapshot().second.objs("harnesses").single().field("name"), "cached catalog survives transient failure")
+        nowMs += 60_000L
+        b.pollSlow()
+        assertEquals(5, slowCli.harnessCalls(), "failed refresh backs off instead of retrying every 60 s")
+        nowMs += Board.HARNESS_RETRY_MS
+        failHarness = false
+        harnessVersion = 5
+        b.pollSlow()
+        assertEquals(6, slowCli.harnessCalls(), "retries after HARNESS_RETRY_MS")
+        assertEquals("Antigravity v5", b.snapshot().second.objs("harnesses").single().field("name"))
+    }
+
+    @Test
+    fun emptyProjectsSkipCardListWhenNoCachedCardsExist() {
+        var projectListPayload = obj(
+            """{"projects": [
+                {"id": "p_has", "name": "has", "boardCount": 1, "cardCount": 1},
+                {"id": "p_zero_explicit", "name": "zero-explicit", "boardCount": 1, "cardCount": 0},
+                {"id": "p_zero_proto", "name": "zero-proto", "boardCount": 1}
+            ]}""",
+        )
+        var statusPayload = obj("""{"health": {"status": "ok"}, "cards": 1}""")
+        val cardsByProject = linkedMapOf(
+            "p_has" to mutableListOf(card("c_1", "p_has", "b_1")),
+            "p_zero_explicit" to mutableListOf(),
+            "p_zero_proto" to mutableListOf(),
+        )
+        val emptyCli = object : Dieter {
+            val listedProjects = CopyOnWriteArrayList<String>()
+            override fun run(args: List<String>, timeout: Duration): JsonElement? =
+                when (args.take(2)) {
+                    listOf("status", "--format") -> statusPayload
+                    listOf("project", "list") -> projectListPayload
+                    listOf("board", "list") -> obj("""{"boards": [{"id": "b_1", "name": "Main", "projectId": "p_has"}]}""")
+                    listOf("chat", "list") -> JsonArray(emptyList())
+                    listOf("card", "list") -> {
+                        val pid = args[args.indexOf("--project") + 1]
+                        listedProjects += pid
+                        JsonArray(cardsByProject.getValue(pid).toList())
+                    }
+                    else -> throw IllegalStateException("unexpected $args")
+                }
+        }
+        val b = Board(emptyCli, home, addon = false)
+        b.pollFast()
+        assertEquals(listOf("p_has"), emptyCli.listedProjects.toList(), "only non-empty projects run card list")
+        assertEquals(listOf("c_1"), b.raw().objs("cards").map { it.field("id") })
+
+        // Once p_zero_explicit gains a card, card list runs for it
+        emptyCli.listedProjects.clear()
+        cardsByProject.getValue("p_zero_explicit") += card("c_2", "p_zero_explicit", "b_2")
+        projectListPayload = obj(
+            """{"projects": [
+                {"id": "p_has", "name": "has", "boardCount": 1, "cardCount": 1},
+                {"id": "p_zero_explicit", "name": "zero-explicit", "boardCount": 1, "cardCount": 1},
+                {"id": "p_zero_proto", "name": "zero-proto", "boardCount": 1}
+            ]}""",
+        )
+        statusPayload = obj("""{"health": {"status": "ok"}, "cards": 2}""")
+        b.refresh()
+        b.pollFast()
+        assertEquals(setOf("p_has", "p_zero_explicit"), emptyCli.listedProjects.toSet())
+        assertEquals(setOf("c_1", "c_2"), b.raw().objs("cards").map { it.field("id") }.toSet())
+
+        // When p_zero_explicit drops back to 0 cards while we still cache c_2, list it once to clear cached cards, then skip thereafter
+        emptyCli.listedProjects.clear()
+        cardsByProject.getValue("p_zero_explicit").clear()
+        projectListPayload = obj(
+            """{"projects": [
+                {"id": "p_has", "name": "has", "boardCount": 1, "cardCount": 1},
+                {"id": "p_zero_explicit", "name": "zero-explicit", "boardCount": 1},
+                {"id": "p_zero_proto", "name": "zero-proto", "boardCount": 1}
+            ]}""",
+        )
+        statusPayload = obj("""{"health": {"status": "ok"}, "cards": 1}""")
+        b.refresh()
+        b.pollFast()
+        assertEquals(setOf("p_has", "p_zero_explicit"), emptyCli.listedProjects.toSet(), "lists once to clear cached card")
+        assertEquals(listOf("c_1"), b.raw().objs("cards").map { it.field("id") })
+
+        emptyCli.listedProjects.clear()
+        b.refresh()
+        b.pollFast()
+        assertEquals(listOf("p_has"), emptyCli.listedProjects.toList(), "skipped again once cached cards are empty")
+
+        // All projects empty (all cardCount omitted in proto3 JSON, status cards == 0): 0 card list calls
+        emptyCli.listedProjects.clear()
+        cardsByProject.getValue("p_has").clear()
+        projectListPayload = obj(
+            """{"projects": [
+                {"id": "p_has", "name": "has", "boardCount": 1},
+                {"id": "p_zero_proto", "name": "zero-proto", "boardCount": 1}
+            ]}""",
+        )
+        statusPayload = obj("""{"health": {"status": "ok"}, "cards": 0}""")
+        b.refresh()
+        b.pollFast() // clears p_has cached card
+        emptyCli.listedProjects.clear()
+        b.refresh()
+        b.pollFast()
+        assertEquals(emptyList(), emptyCli.listedProjects.toList(), "zero card list calls when all projects are empty")
+    }
+
+    @Test
+    fun idleFullPollIntervalIsLongerThanActiveInterval() {
+        assertTrue(Board.IDLE_POLL_MS > Board.ACTIVE_POLL_MS, "idle full-poll interval should exceed active interval")
+        assertFalse(board.hasRunning())
+        assertEquals(Board.IDLE_POLL_MS, board.fullPollIntervalMs())
+
+        // Idle: aging past ACTIVE_POLL_MS (but below IDLE_POLL_MS) still uses cheap card show
+        board.ageFullPoll(Board.ACTIVE_POLL_MS + 1_000)
+        board.refresh(ids = listOf("c_a1"))
+        assertTrue(board.cheap(), "still cheap while idle below IDLE_POLL_MS")
+        board.pollFast()
+        assertEquals(listOf("card show"), cli.kinds())
+
+        // Active: with a running card, aging past ACTIVE_POLL_MS triggers a full poll
+        board.patch("c_a1", "runtime" to "running")
+        assertTrue(board.hasRunning())
+        assertEquals(Board.ACTIVE_POLL_MS, board.fullPollIntervalMs())
+        cli.kinds()
+        board.pollFast() // reconcile patch via card show
+        cli.kinds()
+        cli.set("p_a", 0, "runtime" to "running")
+        board.refresh(ids = listOf("c_a1"))
+        board.pollFast()
+        cli.kinds()
+        assertTrue(board.hasRunning())
+        board.ageFullPoll(Board.ACTIVE_POLL_MS + 1_000)
+        board.refresh(ids = listOf("c_a1"))
+        assertFalse(board.cheap(), "active card requires full poll after ACTIVE_POLL_MS")
+        board.pollFast()
+        assertTrue("project list" in cli.kinds())
+    }
+
+    @Test
+    fun snapshotAndDreamfallDecorateReuseObjectsWhenUnchanged() {
+        var nowMs = 1_000_000L
+        var cpu = 11.0
+        val slowCli = object : Dieter {
+            override fun run(args: List<String>, timeout: Duration): JsonElement? =
+                when (args.take(2)) {
+                    listOf("status", "--format") -> obj("""{"health": {"status": "ok"}}""")
+                    listOf("project", "list") -> obj("""{"projects": [{"id": "p_df", "name": "df", "boardCount": 1, "cardCount": 1}]}""")
+                    listOf("board", "list") -> obj("""{"boards": [{"id": "b_e", "name": "Enum", "projectId": "p_df"}]}""")
+                    listOf("chat", "list") -> JsonArray(emptyList())
+                    listOf("card", "list") -> JsonArray(listOf(card("c_e1", "p_df", "b_e")))
+                    listOf("machine", "info") -> obj("""{"hostname": "pi", "cpuUsagePercent": $cpu, "collectedAt": "t$nowMs"}""")
+                    listOf("quota", "list") -> obj("""{"groups": []}""")
+                    listOf("machine", "list") -> obj("""{"daemons": [{"id": "d_here", "name": "pi", "online": true}]}""")
+                    listOf("harness", "list") -> obj("""{"harnesses": [{"id": "mock", "name": "Mock", "models": []}]}""")
+                    else -> throw IllegalStateException("unexpected $args")
+                }
+        }
+        val b = Board(slowCli, home, addon = false, now = { nowMs })
+        b.dreamfall.seed(mapOf("p.df_0123456789" to pipe))
+        b.pollFast()
+        b.pollSlow()
+
+        val (r1, s1) = b.snapshot()
+        val (r2, s2) = b.snapshot()
+        assertEquals(r1, r2)
+        assertSame(s1, s2, "repeated snapshot() without changes reuses cached JsonObject")
+
+        // Slow poll changing only machine stats reuses decorated cards, dreamfall and stageCards
+        nowMs += 60_000L
+        cpu = 22.0
+        b.pollSlow()
+        val (_, s3) = b.snapshot()
+        assertNotSame(s1, s3)
+        assertEquals("22.0", s3.obj("machine")!!.field("cpu_percent"))
+        assertSame(s1["cards"], s3["cards"], "decorated cards reused when cards did not change")
+        assertSame(s1["dreamfall"], s3["dreamfall"], "dreamfall view reused when dreamfall did not change")
+        assertSame(b.dreamfall.cachedStageCards(s1), b.dreamfall.cachedStageCards(s3), "stageCards reused")
+
+        // Dreamfall mutation invalidates the cache
+        b.dreamfall.putLocal("c.c_e1", obj("""{"stage": "enumeration", "category": "Energy"}"""))
+        val (_, s4) = b.snapshot()
+        assertNotSame(s3["dreamfall"], s4["dreamfall"])
+        assertEquals("Energy", s4.obj("dreamfall")!!.obj("records")!!.obj("c_e1")!!.field("category"))
     }
 }
