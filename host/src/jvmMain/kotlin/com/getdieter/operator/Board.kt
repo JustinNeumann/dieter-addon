@@ -5,6 +5,7 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.time.Duration.Companion.seconds
@@ -22,11 +23,12 @@ import kotlinx.serialization.json.putJsonArray
 /**
  * The board's state: what Home Assistant (`/api/state`, `/api/ha`, its events) and the add-on core (`/api/events`)
  * read (bridge/dieter_bridge.py's State until 0.6.431.21). From the CLI: status, projects, boards, the cards of each
- * project and the chats, listed in parallel; the cards and chats `dieter watch changes` reports changed ([ChangeWatch])
- * are re-read one by one, everything is listed every minute (every [POLL_MS] while that stream is down). Machine,
- * quota, harnesses and machines come from a slow poll of their own. A change made here (move, rename, archive, a new
- * card) is shown at once ([patch], [add]) and kept until a poll that started after it has it from the daemon. The
- * Dreamfall records and stage boards are [dreamfall]'s, merged in by [snapshot].
+ * non-empty project and the chats; the cards and chats `dieter watch changes` reports changed ([ChangeWatch]) are
+ * re-read one by one, everything is listed every [ACTIVE_POLL_MS] while agents are running or [IDLE_POLL_MS] when idle
+ * (every [POLL_MS] while that stream is down). Machine, quota, machines and (cached) harnesses come from a slow poll of
+ * their own. A change made here (move, rename, archive, a new card) is shown at once ([patch], [add]) and kept until a
+ * poll that started after it has it from the daemon. The Dreamfall records and stage boards are [dreamfall]'s, merged
+ * in by [snapshot].
  */
 class Board(
     private val dieter: Dieter,
@@ -40,6 +42,7 @@ class Board(
     private val haEvent: (String, JsonObject) -> Unit = { _, _ -> },
     private val usage: Usage? = null,
     private val claudeAuth: (() -> JsonObject)? = null,
+    private val now: () -> Long = System::currentTimeMillis,
 ) {
     val dreamfall = DreamfallView(onChange = ::touch, onBoards = { refresh() })
     val watch = ChangeWatch(this)
@@ -55,6 +58,11 @@ class Board(
     private var lastFinished: JsonObject? = null            // {id, kind, title, at, lane, project}
     private var lastReview: JsonObject? = null
     private val polling = ReentrantLock()                   // one fast poll at a time: they would only queue up in the daemon
+    private val slowPolling = ReentrantLock()               // one slow poll at a time: startup/restart/slowLoop do not double-run probes
+    private val harnessGeneration = AtomicInteger(0)        // bumped on auth/daemon restart to refresh the cached harness catalog
+    private var cachedHarnesses: List<JsonObject> = emptyList()
+    private var harnessesAt = 0L
+    private var harnessesGen = -1
     private val wake = Flag()                               // a change was reported: poll (after the rest, see loop)
     private val hurry = Flag()                              // someone waits for that poll (refresh(wait)): rest POLL_GAP_MS only
     private var wanted = 0L                                 // refresh() requests ...
@@ -64,7 +72,7 @@ class Board(
     @Volatile private var base: Base? = null                // the lists of the polls
     @Volatile private var where = mapOf<String, Where>()    // card/chat id -> where the last poll saw it
     @Volatile private var lastFull = 0L
-    @Volatile private var projectIds = listOf<String>()     // the last poll's projects: their lists start without waiting for `project list`
+    @Volatile private var anyRunning = false                // whether any card or chat is currently running (shorter full-poll interval)
     private var polledLanes = mapOf<String, String>()       // card id -> lane as the last poll saw it (without patches), for dieter_card_review
     private val patches = HashMap<String, Pair<Map<String, JsonElement>, Long>>()   // changes made here a poll may not have seen yet
     private val added = HashMap<String, Pair<JsonObject, Long>>()                     // cards and chats created here, the same for new ones
@@ -73,11 +81,11 @@ class Board(
 
     private class Slow(
         val machine: JsonElement = JsonNull,
-        val quota: List<JsonObject> = emptyList(),
-        val harnesses: List<JsonObject> = emptyList(),
-        val machines: List<JsonObject> = emptyList(),
+        val quota: JsonArray = EMPTY_ARRAY,
+        val harnesses: JsonArray = EMPTY_ARRAY,
+        val machines: JsonArray = EMPTY_ARRAY,
         val claudeAuth: JsonElement = JsonNull,
-        val backends: JsonArray = JsonArray(emptyList()),
+        val backends: JsonArray = EMPTY_ARRAY,
     )
 
     /** status, projects, boards, cards per project and chats as the last poll listed or re-read them */
@@ -113,6 +121,7 @@ class Board(
             patches[cid] = (patches[cid]?.first.orEmpty() + set) to now
             if (data["ok"].truthy()) {
                 data = data.updated(*listOf("cards", "chats").map { k -> k to data.objs(k).map { c -> if (c.field("id") == cid) JsonObject(c + set) else c } }.toTypedArray())
+                updateRunningLocked(data)
                 bump()
             }
         }
@@ -129,16 +138,35 @@ class Board(
             added[card.field("id")] = card to System.nanoTime()
             if (data["ok"].truthy()) {
                 data = data.updated(key to listOf(card) + data.objs(key).filter { it.field("id") != card.field("id") })
+                updateRunningLocked(data)
                 bump()
             }
         }
         refresh(ids = listOf(card.field("id")))
     }
 
-    /** (rev, the state): the polls' state with the open questions and Dreamfall's view. */
+    private class SnapshotCache(
+        val rev: Long,
+        val data: JsonObject,
+        val questions: JsonArray,
+        val dfVersion: Long,
+        val result: JsonObject,
+    )
+
+    @Volatile private var snapshotCache: SnapshotCache? = null
+
+    /** (rev, the state): the polls' state with the open questions and Dreamfall's view, cached while inputs are unchanged. */
     fun snapshot(): Pair<Long, JsonObject> {
         val (r, d) = lock.withLock { rev to data }
-        return r to dreamfall.decorate(d.updated("questions" to questions.pending()["questions"]))
+        val q = questions.pendingList()
+        val dfVer = dreamfall.version
+        val hit = snapshotCache
+        if (hit != null && hit.rev == r && hit.data === d && hit.questions === q && hit.dfVersion == dfVer) {
+            return r to hit.result
+        }
+        val decorated = dreamfall.decorate(d.updated("questions" to q))
+        snapshotCache = SnapshotCache(r, d, q, dfVer, decorated)
+        return r to decorated
     }
 
     /** Something outside the polls changed (a question arrived or was answered, a Dreamfall record): push to the pages. */
@@ -158,27 +186,38 @@ class Board(
      * Returns when the client has left (a send throws).
      */
     fun stream(fields: List<String>?, sse: Sse) {
-        fun only(d: JsonObject) = JsonObject(fields.orEmpty().associateWith { k -> if (k == "dreamfall_cards") DreamfallView.stageCards(d) else d[k] ?: JsonNull })
-        fun pick(rev: Long, d: JsonObject) = JsonObject(mapOf("rev" to JsonPrimitive(rev)) + if (fields != null) only(d) else d)
+        fun only(d: JsonObject) = JsonObject(fields.orEmpty().associateWith { k ->
+            if (k == "dreamfall_cards") dreamfall.cachedStageCards(d) else d[k] ?: JsonNull
+        })
+        fun sameFields(a: JsonObject, b: JsonObject?): Boolean {
+            if (b == null || a.size != b.size) return false
+            for ((k, v) in a) {
+                val other = b[k] ?: return false
+                if (v !== other && v != other) return false
+            }
+            return true
+        }
+        fun pick(rev: Long, d: JsonObject, subset: JsonObject? = null) = JsonObject(mapOf("rev" to JsonPrimitive(rev)) + (subset ?: d))
         fun ping() = sse.send("ping", buildJsonObject { put("t", epochSeconds()) })
         var (rev, data) = snapshot()
-        sse.send("state", pick(rev, data))
         var sent = if (fields != null) only(data) else null
+        sse.send("state", pick(rev, data, sent))
         var lastBeat = System.currentTimeMillis()
         var lastPush = lastBeat
         while (true) {
             if (waitChange(rev, 15_000) != rev) {
                 (lastPush + PUSH_GAP_MS - System.currentTimeMillis()).takeIf { it > 0 }?.let(Thread::sleep)
                 snapshot().let { rev = it.first; data = it.second }
-                if (fields != null) {
+                val subset = if (fields != null) {
                     val now = only(data)
-                    if (now == sent) {   // nothing the subscriber asked for changed
+                    if (sameFields(now, sent)) {   // nothing the subscriber asked for changed
                         if (System.currentTimeMillis() - lastBeat > 14_000) ping().also { lastBeat = System.currentTimeMillis() }
                         continue
                     }
                     sent = now
-                }
-                sse.send("state", pick(rev, data))
+                    now
+                } else null
+                sse.send("state", pick(rev, data, subset))
                 lastPush = System.currentTimeMillis()
                 lastBeat = lastPush
             } else if (System.currentTimeMillis() - lastBeat > 14_000) {
@@ -232,30 +271,57 @@ class Board(
         return cards.take(CARD_LIMIT)
     }
 
+    /** Wakes the poll loop immediately (e.g. when `dieter watch changes` ends so fallback polling starts without waiting out [IDLE_POLL_MS]). */
+    internal fun wakeUp() {
+        wake.set()
+    }
+
+    /** Whether any card or chat currently has runtime == "running". */
+    internal fun hasRunning(): Boolean = anyRunning
+
+    /** Full-poll safety-net interval while `dieter watch changes` is healthy: shorter while agents are running, longer when idle. */
+    internal fun fullPollIntervalMs(): Long = if (anyRunning) minOf(ACTIVE_POLL_MS, IDLE_POLL_MS) else IDLE_POLL_MS
+
+    private fun updateRunningLocked(d: JsonObject) {
+        anyRunning = d.objs("cards").any { it.field("runtime") == "running" } ||
+            d.objs("chats").any { it.field("runtime") == "running" }
+    }
+
     /**
-     * status, projects, boards, cards and chats from the CLI, in parallel: one after the other they took ~7 s with three
-     * projects on a Pi 5. `card list` without --project answers for one project only, so it runs per project; the last
-     * poll's projects start at once, a project that is new since then once `project list` has answered. `chat list`
-     * without --project lists every project's chats in ~0.4 s, where each --project call took ~2 s.
+     * status, projects, boards, cards and chats from the CLI. `status`, `project list`, `board list` and `chat list`
+     * run in parallel first; once `project list` answers, `card list` runs in parallel only for projects that may have
+     * cards, skipping projects whose `project list` reports `cardCount == 0` when no cached cards exist for them (each
+     * `card list` costs the daemon ~2-3 CPU-seconds on a Pi even for an empty project). `chat list` without --project
+     * lists every project's chats in one call.
      */
     private fun fetchAll(): Base {
+        val prev = base
         val status = pool.submit<JsonElement?> { dieter.run("status", "--format", "json", timeout = 15.seconds) }
         val projectList = pool.submit<JsonElement?> { dieter.run("project", "list", "--format", "json", timeout = 15.seconds) }
         val boardList = pool.submit<JsonElement?> { dieter.run("board", "list", "--format", "json", timeout = 15.seconds) }
         val chatList = pool.submit<JsonElement?> { dieter.run("chat", "list", "--format", "json", timeout = 15.seconds) }
-        val cardLists = projectIds.associateWith { pid -> pool.submit<List<JsonObject>> { cardList(pid) } }.toMutableMap()
         val projects = projectList.result().unwrap("projects")
-        for (p in projects) cardLists.getOrPut(p.field("id")) { pool.submit<List<JsonObject>> { cardList(p.field("id")) } }
+        val statusObj = status.result() as? JsonObject ?: JsonObject(emptyMap())
+        val listHasCardCounts = projects.any { "cardCount" in it || "card_count" in it }
+        val statusCardsZero = (statusObj["cards"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull() == 0L
+        val cardLists = linkedMapOf<String, Future<List<JsonObject>>>()
+        for (p in projects) {
+            val pid = p.field("id")
+            val cachedEmpty = prev?.cards?.get(pid).isNullOrEmpty() && !dreamfall.hasCardsForProject(pid)
+            if (cachedEmpty && isProjectCardCountZero(p, listHasCardCounts, statusCardsZero)) continue
+            cardLists[pid] = pool.submit<List<JsonObject>> { cardList(pid) }
+        }
         val pids = projects.map { it.field("id") }.toSet()
-        val base = Base(
-            status = status.result() as? JsonObject ?: JsonObject(emptyMap()),
+        return Base(
+            status = statusObj,
             projects = projects,
             boards = boardList.result().unwrap("boards"),
-            cards = projects.associate { it.field("id") to cardLists.getValue(it.field("id")).result() },
+            cards = projects.associate { p ->
+                val pid = p.field("id")
+                pid to (cardLists[pid]?.result() ?: emptyList())
+            },
             chats = chatList.result().unwrap("chats").map { normCard(it, "chat") }.filter { it.field("project_id") in pids },   // only the listed projects' chats
         )
-        projectIds = projects.map { it.field("id") }
-        return base
     }
 
     /**
@@ -338,7 +404,7 @@ class Board(
     /** Whether the pending poll only re-reads cards and chats of this machine (`card show`, ~0.05 s each). */
     internal fun cheap(): Boolean {
         val ids = lock.withLock {
-            if (wantFull || wantIds.isEmpty() || wantIds.size > SHOW_MAX || System.currentTimeMillis() - lastFull > IDLE_POLL_MS) return false
+            if (wantFull || wantIds.isEmpty() || wantIds.size > SHOW_MAX || now() - lastFull > fullPollIntervalMs()) return false
             wantIds.toList()
         }
         val localId = localDaemon(home).first
@@ -347,11 +413,11 @@ class Board(
 
     /**
      * One poll: what [refresh] asked for since the last one; everything when nothing was named (the timed poll) or the
-     * last full poll is a minute old. Returns whether it listed (the expensive calls).
+     * last full poll is older than [fullPollIntervalMs]. Returns whether it listed (the expensive calls).
      */
     fun pollFast(): Boolean = polling.withLock {
         val (want, ids) = lock.withLock {
-            val ids = wantIds.takeUnless { wantFull || it.isEmpty() || System.currentTimeMillis() - lastFull > IDLE_POLL_MS || base == null }?.toSet()
+            val ids = wantIds.takeUnless { wantFull || it.isEmpty() || now() - lastFull > fullPollIntervalMs() || base == null }?.toSet()
             wantFull = false
             wantIds = mutableSetOf()
             wanted to ids
@@ -377,7 +443,7 @@ class Board(
                     null
                 }
             }
-            some ?: Read(fetchAll(), emptySet(), null, true).also { lastFull = System.currentTimeMillis() }
+            some ?: Read(fetchAll(), emptySet(), null, true).also { lastFull = now() }
         } catch (e: CliError) {
             lock.withLock {
                 if (data["ok"].truthy() || data.field("error") != e.message) {
@@ -403,14 +469,17 @@ class Board(
         // re-enrolled) cannot be used: hide such checkouts, mark such cards as orphaned.
         val (localId, enrolled) = localDaemon(home)
         val slow = slow
-        val known = if (enrolled) slow.machines.map { it.field("id") }.filter { it.isNotEmpty() }.toMutableSet().apply { if (localId.isNotEmpty()) add(localId) } else mutableSetOf()
-        fun orphan(c: JsonObject) = c.updated("orphaned" to (known.isNotEmpty() && c.field("owner_daemon_id").let { it.isNotEmpty() && it !in known }))
+        val known = if (enrolled) slow.machines.filterIsInstance<JsonObject>().map { it.field("id") }.filter { it.isNotEmpty() }.toMutableSet().apply { if (localId.isNotEmpty()) add(localId) } else mutableSetOf()
+        fun orphan(c: JsonObject): JsonObject {
+            val expected = JsonPrimitive(known.isNotEmpty() && c.field("owner_daemon_id").let { it.isNotEmpty() && it !in known })
+            return if (c["orphaned"] == expected) c else c.updated("orphaned" to expected)
+        }
         cards = cards.map(::orphan)
         chats = chats.map(::orphan)
         val projectName = projects.associate { it.field("id") to (it["name"] ?: JsonNull) }
         val now = epochSeconds()
         var finished: JsonObject? = null
-        for (c in cards + chats) {
+        fun trackTurn(c: JsonObject) {
             val id = c.field("id")
             val prev = runtimeSeen[id]
             val seq = (c["response_seq"] as? JsonPrimitive)?.contentOrNull?.takeIf { s -> s.isNotEmpty() && s.all { it.isDigit() } }?.toLong()
@@ -425,6 +494,8 @@ class Board(
             runtimeSeen[id] = c.field("runtime")
             if (seq != null) seqSeen[id] = seq
         }
+        cards.forEach(::trackTurn)
+        chats.forEach(::trackTurn)
         val prevLanes = lock.withLock { if (data["ok"].truthy()) polledLanes else emptyMap() }
         var review: JsonObject? = null
         for (c in cards) {
@@ -435,18 +506,15 @@ class Board(
             }
         }
         val health = status.obj("health")
-        val next = buildJsonObject {
-            put("ok", true)
-            put("error", null as String?)
-            put("generated_at", now)
-            put("daemon", buildJsonObject {
-                put("health", health?.get("status") ?: JsonNull)
-                put("version", health?.get("release_version") ?: JsonNull)
-                put("route", status["route"] ?: JsonNull)
-                put("counts", JsonObject(listOf("projects", "boards", "cards", "chats").associateWith { status[it] ?: JsonNull }))
-            })
-            putJsonArray("projects") {
-                for (p in projects) add(buildJsonObject {
+        val daemonObj = buildJsonObject {
+            put("health", health?.get("status") ?: JsonNull)
+            put("version", health?.get("release_version") ?: JsonNull)
+            put("route", status["route"] ?: JsonNull)
+            put("counts", JsonObject(listOf("projects", "boards", "cards", "chats").associateWith { status[it] ?: JsonNull }))
+        }
+        val projectsArr = JsonArray(
+            projects.map { p ->
+                buildJsonObject {
                     put("id", p["id"] ?: JsonNull); put("name", p["name"] ?: JsonNull); put("path", p["path"] ?: JsonNull); put("boards", p["boardCount"] ?: JsonNull)
                     putJsonArray("checkouts") {
                         for (c in p.objs("checkouts")) {
@@ -458,59 +526,90 @@ class Board(
                             })
                         }
                     }
-                })
-            }
-            put("boards", JsonArray(boards.map(::normBoard)))
-            put("cards", JsonArray(cards))
-            put("chats", JsonArray(chats))
-            put("addon", addon)
-            put("machine", slow.machine)
-            put("quota", JsonArray(slow.quota))
-            put("harnesses", JsonArray(slow.harnesses))
-            put("machines", JsonArray(slow.machines))
-            put("claude_auth", slow.claudeAuth)
-            put("backends", slow.backends)
-        }
+                }
+            },
+        )
+        val normBoards = boards.map(::normBoard)
         finished?.let { haEvent("dieter_turn_finished", it) }
         review?.let { haEvent("dieter_card_review", it) }
         lock.withLock {
             finished?.let { lastFinished = it }
             review?.let { lastReview = it }
             polledLanes = cards.associate { it.field("id") to it.field("lane") }
-            val rows = linkedMapOf("cards" to cards.toMutableList(), "chats" to chats.toMutableList())
-            for ((cid, entry) in added.entries.toList()) {
-                val (card, at) = entry
-                if (at < started && covered(cid)) {   // this poll asked the daemon after the create
-                    added.remove(cid)
-                    continue
+            val finalCards: List<JsonObject>
+            val finalChats: List<JsonObject>
+            if (added.isEmpty() && patches.isEmpty()) {
+                finalCards = cards
+                finalChats = chats
+            } else {
+                val cardListMut = cards.toMutableList()
+                val chatListMut = chats.toMutableList()
+                for ((cid, entry) in added.entries.toList()) {
+                    val (card, at) = entry
+                    if (at < started && covered(cid)) {   // this poll asked the daemon after the create
+                        added.remove(cid)
+                        continue
+                    }
+                    val list = if (card.field("kind") == "card") cardListMut else chatListMut
+                    if (list.none { it.field("id") == cid }) list.add(0, card)
                 }
-                val list = rows.getValue(if (card.field("kind") == "card") "cards" else "chats")
-                if (list.none { it.field("id") == cid }) list.add(0, card)
-            }
-            for ((cid, entry) in patches.entries.toList()) {
-                val (fields, at) = entry
-                if (at < started && covered(cid)) {   // this poll asked the daemon after the change
-                    patches.remove(cid)
-                    continue
+                for ((cid, entry) in patches.entries.toList()) {
+                    val (fields, at) = entry
+                    if (at < started && covered(cid)) {   // this poll asked the daemon after the change
+                        patches.remove(cid)
+                        continue
+                    }
+                    cardListMut.replaceAll { if (it.field("id") == cid) JsonObject(it + fields) else it }
+                    chatListMut.replaceAll { if (it.field("id") == cid) JsonObject(it + fields) else it }
                 }
-                for (list in rows.values) list.replaceAll { if (it.field("id") == cid) JsonObject(it + fields) else it }
+                finalCards = cardListMut
+                finalChats = chatListMut
             }
-            val state = next.updated(
-                "cards" to rows.getValue("cards"),
-                "chats" to rows.getValue("chats"),
-                "last_finished" to lastFinished,
-                "last_review" to lastReview,
-                "boards" to orderBoards(next.objs("boards"), boardOrder()),   // under the lock: a reorder during this poll is not undone
-            )
-            val different = state - "generated_at" != data - "generated_at"
-            data = state
+            val orderedBoards = JsonArray(orderBoards(normBoards, boardOrder()))   // under the lock: a reorder during this poll is not undone
+            val cardsArr = JsonArray(finalCards)
+            val chatsArr = JsonArray(finalChats)
+            val prevOk = data["ok"].truthy()
+            val latestSlow = this.slow
+            fun reuse(key: String, value: JsonElement): JsonElement = if (prevOk && data[key] == value) data[key]!! else value
+            val state = buildJsonObject {
+                put("ok", true)
+                put("error", null as String?)
+                put("generated_at", now)
+                put("daemon", reuse("daemon", daemonObj))
+                put("projects", reuse("projects", projectsArr))
+                put("boards", reuse("boards", orderedBoards))
+                put("cards", reuse("cards", cardsArr))
+                put("chats", reuse("chats", chatsArr))
+                put("addon", addon)
+                put("machine", latestSlow.machine)
+                put("quota", latestSlow.quota)
+                put("harnesses", latestSlow.harnesses)
+                put("machines", latestSlow.machines)
+                put("claude_auth", latestSlow.claudeAuth)
+                put("backends", latestSlow.backends)
+                put("last_finished", lastFinished ?: JsonNull)
+                put("last_review", lastReview ?: JsonNull)
+            }
+            val different = !sameIgnoringGeneratedAt(state, data)
+            data = if (different) state else data.updated("generated_at" to now)
+            updateRunningLocked(data)
             if (different) bump()
         }
         return read.listed == null || read.listed.isNotEmpty() || read.chatsListed
     }
 
-    /** Machine, quota, machines and harnesses: on a thread of their own, so a slow quota probe (up to a minute) does not hold up the board. */
-    fun pollSlow() {
+    /** Marks the cached harness catalog stale so the next slow poll reloads `dieter harness list`. */
+    fun forgetHarnesses() {
+        harnessGeneration.incrementAndGet()
+    }
+
+    /**
+     * Machine, quota, machines and harnesses: on a thread of their own, so a slow quota probe (up to a minute) does not
+     * hold up the board. `dieter harness list` triggers live provider discovery in the daemon (`claude --help`,
+     * `agy models`, OMP/Bun), so it is cached for [HARNESS_TTL_MS] (loaded at startup, refreshed rarely or on auth/daemon
+     * restart via [forgetHarnesses] / [refreshHarnesses]). Antigravity quota badges are still re-attached in memory.
+     */
+    fun pollSlow(refreshHarnesses: Boolean = false) = slowPolling.withLock {
         val machine = try {
             normMachine(dieter.run("machine", "info", timeout = 20.seconds))
         } catch (e: CliError) {
@@ -536,13 +635,37 @@ class Board(
             note("machines", e)
             emptyList()
         }
-        var harnesses = try {
-            dieter.run("harness", "list", "--format", "json", timeout = 15.seconds).unwrap("harnesses").map(::normHarness)
-        } catch (e: CliError) {
-            note("harness", e)
-            emptyList()
+        val gen = harnessGeneration.get()
+        val nowMs = now()
+        val prevRawHarnesses = cachedHarnesses
+        val needHarnesses = refreshHarnesses || prevRawHarnesses.isEmpty() || harnessesGen != gen || (nowMs - harnessesAt) >= HARNESS_TTL_MS
+        val rawHarnesses = if (needHarnesses) {
+            try {
+                val fetched = dieter.run("harness", "list", "--format", "json", timeout = 15.seconds).unwrap("harnesses").map(::normHarness)
+                if (fetched.isNotEmpty()) {
+                    cachedHarnesses = fetched
+                    harnessesAt = nowMs
+                    harnessesGen = gen
+                } else if (prevRawHarnesses.isEmpty()) {
+                    harnessesAt = 0L
+                } else if (refreshHarnesses || harnessesGen != gen) {
+                    cachedHarnesses = emptyList()
+                    harnessesAt = 0L
+                    harnessesGen = gen
+                } else {
+                    harnessesAt = nowMs - HARNESS_TTL_MS + HARNESS_RETRY_MS
+                }
+                cachedHarnesses
+            } catch (e: CliError) {
+                note("harness", e)
+                if (prevRawHarnesses.isNotEmpty() && !refreshHarnesses && harnessesGen == gen) {
+                    harnessesAt = nowMs - HARNESS_TTL_MS + HARNESS_RETRY_MS
+                }
+                cachedHarnesses
+            }
+        } else {
+            prevRawHarnesses
         }
-        harnesses = Usage.agyModelQuota(harnesses, quota)
         if (machines.isEmpty() && machine is JsonObject && !machine["error"].truthy()) {
             // unenrolled daemon (no gateway): `machine list` is empty, so list this machine from `machine info`
             machines = listOf(buildJsonObject {
@@ -556,46 +679,63 @@ class Board(
         }
         val auth = if (addon) claudeAuth?.invoke() ?: JsonNull else JsonNull
         val backends =
-            if (addon) usage?.backends((auth as? JsonObject)?.get("signed_in").truthy()) ?: JsonArray(emptyList())
+            if (addon) usage?.backends((auth as? JsonObject)?.get("signed_in").truthy()) ?: EMPTY_ARRAY
             else JsonArray(quota.map { buildJsonObject { put("id", it["provider"] ?: JsonNull); put("name", it["provider"] ?: JsonNull) } })
-        val facts = Slow(machine, quota, harnesses, machines, auth, backends)
+        val prev = slow
+        val machineEl = if (machine == prev.machine) prev.machine else machine
+        val quotaArr = JsonArray(quota).let { if (it == prev.quota) prev.quota else it }
+        val harnessesArr = if (rawHarnesses === prevRawHarnesses && quotaArr === prev.quota && rawHarnesses.isEmpty() == prev.harnesses.isEmpty()) {
+            prev.harnesses
+        } else {
+            JsonArray(Usage.agyModelQuota(rawHarnesses, quota)).let { if (it == prev.harnesses) prev.harnesses else it }
+        }
+        val machinesArr = JsonArray(machines).let { if (it == prev.machines) prev.machines else it }
+        val authEl = if (auth == prev.claudeAuth) prev.claudeAuth else auth
+        val backendsArr = if (backends == prev.backends) prev.backends else backends
+        val facts = Slow(machineEl, quotaArr, harnessesArr, machinesArr, authEl, backendsArr)
         lock.withLock {
             slow = facts
             if (data["ok"].truthy()) {
-                data = data.updated(
-                    "machine" to facts.machine, "quota" to facts.quota, "harnesses" to facts.harnesses,
-                    "machines" to facts.machines, "claude_auth" to facts.claudeAuth, "backends" to facts.backends,
-                )
-                bump()
+                val slowChanged = data["machine"] !== facts.machine || data["quota"] !== facts.quota ||
+                    data["harnesses"] !== facts.harnesses || data["machines"] !== facts.machines ||
+                    data["claude_auth"] !== facts.claudeAuth || data["backends"] !== facts.backends
+                if (slowChanged) {
+                    data = data.updated(
+                        "machine" to facts.machine, "quota" to facts.quota, "harnesses" to facts.harnesses,
+                        "machines" to facts.machines, "claude_auth" to facts.claudeAuth, "backends" to facts.backends,
+                    )
+                    bump()
+                }
             }
         }
     }
 
     /**
-     * Fast polls: after a reported change ([refresh]), else every minute while the change stream runs and every [POLL_MS]
-     * without it. A poll starts [POLL_GAP_MS] after the previous one at the earliest (a burst of changes is one poll), and
-     * after a poll that listed, [POLL_REST] times as long as that one took, unless all it has to do is re-read this
-     * machine's cards or someone waits for it. On a Pi with ~300 cards every list costs the daemon 1-3 CPU-seconds, and
-     * with 0.6.429.41-.45 a full poll after every change frame kept 2-4 of its cores busy.
+     * Fast polls: after a reported change ([refresh]), else every [ACTIVE_POLL_MS] while agents run or [IDLE_POLL_MS]
+     * when idle while the change stream runs, and every [POLL_MS] without it. A poll starts [POLL_GAP_MS] after the
+     * previous one at the earliest (a burst of changes is one poll), and after a poll that listed, [POLL_REST] times as
+     * long as that one took, unless all it has to do is re-read this machine's cards or someone waits for it. On a Pi
+     * with ~300 cards every list costs the daemon 1-3 CPU-seconds, and with 0.6.429.41-.45 a full poll after every
+     * change frame kept 2-4 of its cores busy.
      */
     fun loop() {
         Thread.ofVirtual().name("board-slow").start(::slowLoop)
         var last = 0L
         var rest = POLL_GAP_MS
         while (true) {
-            wake.await(last + (if (watch.live) IDLE_POLL_MS else POLL_MS) - System.currentTimeMillis())
-            if (!hurry.isSet() && !cheap()) hurry.await(last + rest - System.currentTimeMillis())
-            (last + POLL_GAP_MS - System.currentTimeMillis()).takeIf { it > 0 }?.let(Thread::sleep)
+            wake.await(last + (if (watch.live) fullPollIntervalMs() else POLL_MS) - now())
+            if (!hurry.isSet() && !cheap()) hurry.await(last + rest - now())
+            (last + POLL_GAP_MS - now()).takeIf { it > 0 }?.let(Thread::sleep)
             wake.clear()
             hurry.clear()
-            val began = System.currentTimeMillis()
+            val began = now()
             val listed = try {
                 pollFast()
             } catch (e: Exception) {
                 Log.line("poll: $e")
                 true
             }
-            last = System.currentTimeMillis()
+            last = now()
             rest = if (listed) maxOf(POLL_GAP_MS, ((last - began) * POLL_REST).toLong()) else POLL_GAP_MS
         }
     }
@@ -637,15 +777,46 @@ class Board(
 
     companion object {
         private fun env(key: String, default: Double) = System.getenv(key)?.toDoubleOrNull() ?: default
-        val POLL_MS = (env("BRIDGE_POLL_S", 8.0) * 1000).toLong()            // board poll while the change stream is down
-        val IDLE_POLL_MS = (env("BRIDGE_IDLE_POLL_S", 60.0) * 1000).toLong() // full poll (safety net) while `dieter watch changes` runs
+        val POLL_MS = (env("BRIDGE_POLL_S", 8.0) * 1000).toLong()              // board poll while the change stream is down
+        val ACTIVE_POLL_MS = (env("BRIDGE_ACTIVE_POLL_S", 60.0) * 1000).toLong() // full poll while watch is live and agents are running
+        val IDLE_POLL_MS = (env("BRIDGE_IDLE_POLL_S", 600.0) * 1000).toLong()  // full poll (safety net) while watch is live and idle
         val POLL_GAP_MS = (env("BRIDGE_POLL_GAP_S", 1.0) * 1000).toLong()    // rest between two polls (a burst of changes is one poll)
         val POLL_REST = env("BRIDGE_POLL_REST", 4.0)                         // after a poll that listed: rest this many times as long as it took
         val PUSH_GAP_MS = (env("BRIDGE_PUSH_GAP_S", 0.3) * 1000).toLong()    // the events stream: at most one state push per this long
         val SLOW_POLL_MS = (env("BRIDGE_SLOW_POLL_S", 60.0) * 1000).toLong()
+        val HARNESS_TTL_MS = (env("BRIDGE_HARNESS_TTL_S", 6 * 3600.0) * 1000).toLong() // harness catalog cache TTL
+        const val HARNESS_RETRY_MS = 600_000L // retry backoff when a periodic harness refresh fails with cached data
+        private val EMPTY_ARRAY = JsonArray(emptyList())
         const val SHOW_MAX = 24        // changed cards re-read one by one (`card show`); more, and the poll lists everything
         const val CARD_LIMIT = 200     // cards per project in the state (the daemon sorts by lane name, then position)
         val LANES = listOf("todo", "running", "review", "done")
+
+        /**
+         * True when `project list` reports 0 cards for [project]. Proto3 JSON omits zero-valued scalar fields
+         * (`cardCount` is absent when 0, just like `chatCount`), so an absent `cardCount` means 0 whenever another
+         * project in the list carries `cardCount`, `status` reports `cards == 0`, or [project] carries proto project
+         * metadata (`boardCount`, `createdAt`, `chatCount`). Minimal test fixtures without those fields return false.
+         */
+        internal fun isProjectCardCountZero(project: JsonObject, listHasCardCounts: Boolean, statusCardsZero: Boolean): Boolean {
+            val explicit = project["cardCount"] ?: project["card_count"]
+            if (explicit != null && explicit !is JsonNull) {
+                return (explicit as? JsonPrimitive)?.contentOrNull?.toLongOrNull() == 0L
+            }
+            if (listHasCardCounts || statusCardsZero) return true
+            return "boardCount" in project || "board_count" in project || "createdAt" in project || "created_at" in project || "chatCount" in project || "chat_count" in project
+        }
+
+        private fun sameIgnoringGeneratedAt(a: JsonObject, b: JsonObject): Boolean {
+            val sizeA = if ("generated_at" in a) a.size - 1 else a.size
+            val sizeB = if ("generated_at" in b) b.size - 1 else b.size
+            if (sizeA != sizeB) return false
+            for ((k, v) in a) {
+                if (k == "generated_at") continue
+                val other = b[k] ?: return false
+                if (v !== other && v != other) return false
+            }
+            return true
+        }
 
         /** Until `dieter status` reports the daemon healthy (the operator starts and supervises it); logs its release. */
         fun waitHealthy(dieter: Dieter, timeoutMs: Long): Boolean {

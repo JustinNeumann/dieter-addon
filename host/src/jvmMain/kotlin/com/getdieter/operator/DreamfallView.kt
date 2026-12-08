@@ -2,6 +2,7 @@ package com.getdieter.operator
 
 import java.time.Instant
 import java.time.temporal.ChronoUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -29,6 +30,26 @@ class DreamfallView(private val onChange: () -> Unit = {}, private val onBoards:
     @Volatile private var caughtUp = false
     /** stage board id -> lane -> its cards */
     private val cards = HashMap<String, HashMap<String, List<JsonObject>>>()
+    private val versionCounter = AtomicLong(0)
+    val version: Long get() = versionCounter.get()
+
+    private class Snapshot(
+        val version: Long,
+        val ready: Boolean,
+        val pipelines: List<JsonObject>,
+        val extra: List<JsonObject>,
+        val records: HashMap<String, JsonObject>,
+    )
+
+    private class DecoratedCache(
+        val baseCards: JsonElement?,
+        val version: Long,
+        val cards: JsonArray,
+        val dreamfall: JsonObject,
+        val stageCards: JsonArray,
+    )
+
+    @Volatile private var decoratedCache: DecoratedCache? = null
 
     /** `dieter kv watch` for good, again after it ends (the daemon restarted). */
     fun watch(bin: String) {
@@ -85,6 +106,7 @@ class DreamfallView(private val onChange: () -> Unit = {}, private val onBoards:
             }
             live = staging == null
             boardsChanged = live && stageBoards() != boards
+            if (changed && live) versionCounter.incrementAndGet()
         }
         if (changed && live) onChange()
         if (boardsChanged) onBoards()   // a pipeline appeared (also: the snapshot arrived after the first poll) or went
@@ -99,9 +121,13 @@ class DreamfallView(private val onChange: () -> Unit = {}, private val onBoards:
         records.clear()
         records.putAll(found)
         caughtUp = true
+        versionCounter.incrementAndGet()
     }
 
-    internal fun seedLane(boardId: String, lane: String, list: List<JsonObject>) = synchronized(lock) { cards.getOrPut(boardId) { HashMap() }[lane] = list }
+    internal fun seedLane(boardId: String, lane: String, list: List<JsonObject>) = synchronized(lock) {
+        cards.getOrPut(boardId) { HashMap() }[lane] = list
+        versionCounter.incrementAndGet()
+    }
 
     /** The held cards of a stage board (every lane), or null when the board has not been read yet. */
     internal fun cardsOf(boardId: String): List<JsonObject>? = synchronized(lock) { cards[boardId]?.takeIf { it.isNotEmpty() }?.values?.flatten() }
@@ -112,7 +138,10 @@ class DreamfallView(private val onChange: () -> Unit = {}, private val onBoards:
 
     /** A write made here (an action of the person), shown before the watch delivers it; null removes it. */
     fun putLocal(key: String, value: JsonObject?) {
-        synchronized(lock) { if (value == null) records.remove(key) else records[key] = value }
+        synchronized(lock) {
+            if (value == null) records.remove(key) else records[key] = value
+            versionCounter.incrementAndGet()
+        }
         onChange()
     }
 
@@ -123,6 +152,13 @@ class DreamfallView(private val onChange: () -> Unit = {}, private val onBoards:
 
     /** The projects with stage boards: the board's polls list them whole and feed their cards here. */
     fun stageProjects(): Set<String> = synchronized(lock) { pipelinesLocked().map { it.field("project_id") }.filter { it.isNotEmpty() }.toSet() }
+
+    /** True when the view holds any cards on a stage board of [projectId]. */
+    fun hasCardsForProject(projectId: String): Boolean = synchronized(lock) {
+        pipelinesLocked().filter { it.field("project_id") == projectId }
+            .flatMap { p -> p.objs("stages").map { it.field("board_id") } }
+            .any { bid -> cards[bid]?.values?.any { it.isNotEmpty() } == true }
+    }
 
     /** Every card of a project as `card list` returned it (whole, see [stageProjects]): the lanes of its stage boards are taken from it. */
     fun feed(projectId: String, all: List<JsonObject>): Boolean {
@@ -145,6 +181,7 @@ class DreamfallView(private val onChange: () -> Unit = {}, private val onBoards:
             }
             val known = stageBoards()
             if (cards.keys.removeIf { it !in known }) changed = true   // boards that are no longer stages
+            if (changed) versionCounter.incrementAndGet()
         }
         if (changed) onChange()
         return changed
@@ -158,7 +195,10 @@ class DreamfallView(private val onChange: () -> Unit = {}, private val onBoards:
         }
         var any = if (mine.isNotEmpty()) applyLocal(cards = mine) else false
         if (left.isNotEmpty()) {
-            synchronized(lock) { for (byLane in cards.values) for ((lane, list) in byLane) byLane[lane] = list.filter { it.field("id") !in left } }
+            synchronized(lock) {
+                for (byLane in cards.values) for ((lane, list) in byLane) byLane[lane] = list.filter { it.field("id") !in left }
+                versionCounter.incrementAndGet()
+            }
             onChange()
             any = true
         }
@@ -207,6 +247,7 @@ class DreamfallView(private val onChange: () -> Unit = {}, private val onBoards:
                     changed = true
                 }
             }
+            if (changed) versionCounter.incrementAndGet()
         }
         if (changed) onChange()
         return changed
@@ -214,18 +255,24 @@ class DreamfallView(private val onChange: () -> Unit = {}, private val onBoards:
 
     /**
      * The state plus "dreamfall": pipelines, compact records of the cards on the page, latest runs; the stage boards'
-     * cards are merged into the state's cards (the newer copy wins).
+     * cards are merged into the state's cards (the newer copy wins). Reuses the last decorated cards/dreamfall/stageCards
+     * when neither `data["cards"]` nor this view changed (avoiding full-state JSON churn on slow-poll or `/api/ha` reads).
      */
     fun decorate(data: JsonObject): JsonObject {
         if (!data["ok"].truthy()) return data
-        val (pipelines, extra, records) = synchronized(lock) {
+        val baseCards = data["cards"]
+        val hit = decoratedCache
+        if (hit != null && hit.baseCards === baseCards && hit.version == versionCounter.get()) {
+            return data.updated("cards" to hit.cards, "dreamfall" to hit.dreamfall)
+        }
+        val snap = synchronized(lock) {
             val pipelines = pipelinesLocked()
             val stageBoards = pipelines.flatMap { p -> p.objs("stages").map { it.field("board_id") } }.toSet()
-            Triple(pipelines, stageBoards.flatMap { cards[it]?.values?.flatten().orEmpty() }, HashMap(records))
+            Snapshot(versionCounter.get(), caughtUp, pipelines, stageBoards.flatMap { cards[it]?.values?.flatten().orEmpty() }, HashMap(records))
         }
         val byId = linkedMapOf<String, JsonObject>()
         for (c in data.objs("cards")) byId[c.field("id")] = c
-        for (c in extra) {
+        for (c in snap.extra) {
             val have = byId[c.field("id")]
             if (have == null || Dreamfall.parseTs(c.field("updated_at")) > Dreamfall.parseTs(have.field("updated_at")))
                 byId[c.field("id")] = c.updated("orphaned" to (have?.get("orphaned")?.truthy() ?: false))
@@ -233,8 +280,8 @@ class DreamfallView(private val onChange: () -> Unit = {}, private val onBoards:
         fun verdict(v: JsonObject?) = v?.let { JsonObject(VERDICT_KEYS.associateWith { k -> it[k] ?: JsonNull }) } ?: JsonNull
         val compact = buildJsonObject {
             for (cid in byId.keys) {
-                val r = records["c.$cid"] ?: continue
-                val source = r.field("source").ifEmpty { null }?.let { records["c.$it"] }
+                val r = snap.records["c.$cid"] ?: continue
+                val source = r.field("source").ifEmpty { null }?.let { snap.records["c.$it"] }
                 val events = r.objs("events")
                 put(cid, buildJsonObject {
                     put("source_verdict", verdict(source?.obj("verdict")))
@@ -249,23 +296,32 @@ class DreamfallView(private val onChange: () -> Unit = {}, private val onBoards:
                 })
             }
         }
-        val runs = records.filter { (k, r) -> k.startsWith("r.") && r.field("pipeline").isNotEmpty() }.values
+        val runs = snap.records.filter { (k, r) -> k.startsWith("r.") && r.field("pipeline").isNotEmpty() }.values
             .groupBy { it.field("pipeline") }
             .mapValues { (_, list) -> JsonArray(list.sortedBy { Dreamfall.parseTs(it.field("started_at")) }.takeLast(12)) }
         // one idea, however many stages it reached: count the cards an idea started as (no source), not its copies
-        val ideas = records.filter { (k, r) -> k.startsWith("c.") && r.field("pipeline").isNotEmpty() && !r["source"].truthy() }.values
+        val ideas = snap.records.filter { (k, r) -> k.startsWith("c.") && r.field("pipeline").isNotEmpty() && !r["source"].truthy() }.values
             .groupingBy { it.field("pipeline") }.eachCount()
-        return data.updated(
-            "cards" to byId.values.toList(),
-            "dreamfall" to buildJsonObject {
-                put("pipelines", JsonArray(pipelines.sortedBy { it.field("created_at") }))
-                put("records", compact)
-                put("runs", JsonObject(runs))
-                put("ready", caughtUp)
-                put("ideas", JsonObject(ideas.mapValues { JsonPrimitive(it.value) }))
-                put("defaults", buildJsonObject { put("navigation_logic", Dreamfall.DEFAULT_NAVIGATION_LOGIC) })
-            },
-        )
+        val decoratedCardsList = byId.values.toList()
+        val decoratedCards = JsonArray(decoratedCardsList)
+        val dreamfallObj = buildJsonObject {
+            put("pipelines", JsonArray(snap.pipelines.sortedBy { it.field("created_at") }))
+            put("records", compact)
+            put("runs", JsonObject(runs))
+            put("ready", snap.ready)
+            put("ideas", JsonObject(ideas.mapValues { JsonPrimitive(it.value) }))
+            put("defaults", buildJsonObject { put("navigation_logic", Dreamfall.DEFAULT_NAVIGATION_LOGIC) })
+        }
+        val stageCardsArr = stageCardsFor(decoratedCardsList, snap.pipelines)
+        decoratedCache = DecoratedCache(baseCards, snap.version, decoratedCards, dreamfallObj, stageCardsArr)
+        return data.updated("cards" to decoratedCards, "dreamfall" to dreamfallObj)
+    }
+
+    /** Cached equivalent of [stageCards] when [data] came from [decorate] with the same cards and dreamfall objects. */
+    fun cachedStageCards(data: JsonObject): JsonElement {
+        val hit = decoratedCache
+        if (hit != null && data["cards"] === hit.cards && data["dreamfall"] === hit.dreamfall) return hit.stageCards
+        return stageCards(data)
     }
 
     /** The full trail of a card and its provenance chain (source cards back to the first stage, copies forward). */
@@ -324,6 +380,7 @@ class DreamfallView(private val onChange: () -> Unit = {}, private val onBoards:
         val LANES = listOf("todo", "running", "review", "done")
         private val MARKER = Regex("${Dreamfall.MARKER} ([A-Za-z0-9_-]+)")
         private val VERDICT_KEYS = listOf("kind", "rationale", "score", "actor", "name", "at", "run")
+        private val EMPTY_ARRAY = JsonArray(emptyList())
 
         fun nowIso(): String = Instant.now().truncatedTo(ChronoUnit.SECONDS).toString()
 
@@ -331,10 +388,14 @@ class DreamfallView(private val onChange: () -> Unit = {}, private val onBoards:
          * The open cards on Dreamfall stage boards (ideas and run cards) with the start of their brief: what the add-on
          * core draws Dreamfall boards from, without the rest of the cards (the events stream's `dreamfall_cards`).
          */
-        fun stageCards(data: JsonObject): JsonElement {
-            val boards = data.obj("dreamfall")?.objs("pipelines").orEmpty().flatMap { p -> p.objs("stages").map { it.field("board_id") } }.toSet()
+        fun stageCards(data: JsonObject): JsonElement =
+            stageCardsFor(data.objs("cards"), data.obj("dreamfall")?.objs("pipelines").orEmpty())
+
+        private fun stageCardsFor(cards: List<JsonObject>, pipelines: List<JsonObject>): JsonArray {
+            val boards = pipelines.flatMap { p -> p.objs("stages").map { it.field("board_id") } }.toSet()
+            if (boards.isEmpty()) return EMPTY_ARRAY
             return JsonArray(
-                data.objs("cards").filter { it.field("board_id") in boards && !it["archived"].truthy() }
+                cards.filter { it.field("board_id") in boards && !it["archived"].truthy() }
                     .map { it.updated("initial_prompt" to it.field("initial_prompt").take(1200)) },
             )
         }

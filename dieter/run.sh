@@ -82,14 +82,15 @@ fi
 # stream, the cards, Dreamfall, the settings, on loopback (127.0.0.1:8096). It runs as the dieter user, the daemon's
 # and the agents', and holds no secret of the add-on's own (not the API key; the Supervisor token only when the agents
 # get Home Assistant). A daemon an exited operator left behind is stopped by the next one before it starts its own.
-# The heap holds the board's state.
+# The heap holds the board's state; ParallelGC with 256 MB headroom and 2 GC threads avoids SerialGC full-GC thrashing
+# on transient JSON bursts while using zero background GC threads when idle.
 (
   while true; do
     setpriv --reuid=dieter --regid=dieter --init-groups env "${operator_env[@]}" HOME=/data USER=dieter LOGNAME=dieter \
       DIETER_OPTIONS_FILE=/data/.operator-options.json DIETER_OPERATOR_TRUSTED_UIDS="0,$(id -u dieter-web)" \
       DIETER_EMBEDDED_GATEWAY_URL="${EMBEDDED_GW_URL}" \
       DIETER_HA_RELAY_URL="${ha_relay}" DIETER_HA_AGENT_URL="${ha_agents}" \
-      java -XX:+UseSerialGC -Xms16m -Xmx128m -Xss512k -XX:MaxMetaspaceSize=64m -XX:ReservedCodeCacheSize=24m \
+      java -XX:+UseParallelGC -XX:ParallelGCThreads=2 -Xms32m -Xmx256m -Xss512k -XX:MaxMetaspaceSize=64m -XX:ReservedCodeCacheSize=24m \
         -XX:TieredStopAtLevel=1 -XX:+ExitOnOutOfMemoryError -Djava.net.preferIPv4Stack=true \
         -cp /opt/web-host/dieter-web-host.jar com.getdieter.operator.MainKt || true
     bashio::log.warning "operator exited; restarting in 5 s"
