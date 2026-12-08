@@ -116,8 +116,11 @@ class ChangeWatch(private val board: Board) {
             } catch (e: Exception) {
                 e.toString()
             }
-            if (live) Log.line("watch: ended ($rc), polling every ${Board.POLL_MS / 1000}s until it is back")
-            live = false
+            if (live) {
+                Log.line("watch: ended ($rc), polling every ${Board.POLL_MS / 1000}s until it is back")
+                live = false
+                board.wakeUp()
+            }
             backoff = if (System.currentTimeMillis() - started > 60_000) 2 else minOf(backoff * 2, 60)
             Thread.sleep(backoff * 1000)
         }

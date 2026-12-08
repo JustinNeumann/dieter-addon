@@ -2,6 +2,42 @@
 
 Version = bundled Dieter release + add-on revision (`0.6.429.1` = Dieter 0.6.429, add-on revision 1).
 
+## 0.6.431.54 (2026-12-08)
+
+- **Perf: Bundle Dieter fork `0.6.431-antigravity.12` (daemon idle CPU & store-projection caching).**
+  - Eliminates the continuous ~16–17 s `agy models` / `agy --help` discovery spawn loop (single-tab `agy models`
+    parsing, `stderr` fallback, per-provider freshness/cooldown, and failure backoff) and extends full-catalog refresh
+    TTL to 15 min with detached singleflight (`JustinNeumann/dieter#6`).
+  - Eliminates O(all records) SQLite and disk scans on 2 s / 10 s maintenance ticks and CLI reads via revision-cached
+    replica snapshots, `kanban.Store` directory projection caching, bounded 4,096-entry LRU `usageCache`, cached
+    `HasQueuedMessages()` / `LocalMergedCards()` / `OrphanedTurnCards()`, and revision-gated channel sync / `WatchChanges`.
+  - Both harness runtime archives and `RUNTIME_SOURCES_SHA` are bit-for-bit unchanged from `0.6.431-antigravity.11`, so
+    existing installations reuse their staged runtime immediately without re-downloading ~775 MB.
+
+## 0.6.431.53 (2026-12-08)
+
+- **Fix: Reduce idle Raspberry Pi CPU load, operator GC thrashing, and Home Assistant backup size.**
+  - **Cache `dieter harness list` (`Board.pollSlow`):** stops invoking `dieter harness list --format json` every 60 s
+    (which spawned `claude --help`, `agy models`, and `omp-discovery.mjs` / Bun discovery processes on every slow poll).
+    The harness catalog is now loaded at startup, cached for 6 hours (`BRIDGE_HARNESS_TTL_S`), and invalidated on auth
+    changes or daemon restarts (`forgetHarnesses`), while Antigravity quota badges continue to attach in memory.
+  - **Skip empty projects & lengthen idle full-poll interval (`Board.fetchAll`, `Board.loop`):** waits for `project list`
+    and skips `dieter card list --project <id>` (~2.2–2.8 s CPU each) for projects reporting `cardCount == 0` when no
+    cached cards exist; raises `BRIDGE_IDLE_POLL_S` from 60 s to 600 s when `dieter watch changes` is healthy and no
+    agents are running (keeping `BRIDGE_ACTIVE_POLL_S` = 60 s while turns are running, and waking immediately if the
+    change watch drops).
+  - **Operator JVM GC tuning & reduced JSON churn (`dieter/run.sh`, `Board`, `DreamfallView`, `Questions`):** switches
+    the operator JVM from `-XX:+UseSerialGC -Xms16m -Xmx128m` to `-XX:+UseParallelGC -XX:ParallelGCThreads=2 -Xms32m
+    -Xmx256m` to eliminate SerialGC full-GC thrashing with zero background GC threads when idle, and caches decorated
+    board/Dreamfall snapshots, `stageCards`, and unchanged JSON subtrees across `/api/ha`, `/api/state`, and slow polls.
+  - **Trim Home Assistant backups (`dieter/config.yaml` `backup_exclude`):** excludes large ephemeral and re-downloadable
+    trees that pushed automatic backups to 5.78 GB (`dieter/recovery/**`, `dieter/git-operations/**`, `dieter/logs/**`,
+    `dieter/uploads/**`, `dieter/memory/**`, `dieter/omp/**`, `.gemini/antigravity-cli/{brain,log,conversations,bin,cache,crashes,updater,implicit,annotations,builtin}/**`,
+    `.claude/{projects,cache,debug,file-history,session-env,shell-snapshots,backups,todos}/**`,
+    `.codex/{tmp,sessions,shell_snapshots,logs_*.sqlite*}`, `.bun/**`, `.omp/**`) while preserving all durable state
+    (cards, conversations, mail, schedules, sync/Dreamfall records, gateway/daemon identities, SSH keys, and provider
+    credentials).
+
 ## 0.6.431.52 (2026-12-04)
 
 - **Fix: Antigravity retired models (`gemini-4-argon-*`, `gemini-3.8-flash-*`, `gpt-oss-120b-medium`), live catalog pruning, and CLI 1.5.24.**
