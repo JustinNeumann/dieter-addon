@@ -2,6 +2,18 @@
 
 Version = bundled Dieter release + add-on revision (`0.6.429.1` = Dieter 0.6.429, add-on revision 1).
 
+## 0.6.431.54 (2026-12-08)
+
+- **Perf: Bundle Dieter fork `0.6.431-antigravity.12` (daemon idle CPU & store-projection caching).**
+  - Eliminates the continuous ~16–17 s `agy models` / `agy --help` discovery spawn loop (single-tab `agy models`
+    parsing, `stderr` fallback, per-provider freshness/cooldown, and failure backoff) and extends full-catalog refresh
+    TTL to 15 min with detached singleflight (`JustinNeumann/dieter#6`).
+  - Eliminates O(all records) SQLite and disk scans on 2 s / 10 s maintenance ticks and CLI reads via revision-cached
+    replica snapshots, `kanban.Store` directory projection caching, bounded 4,096-entry LRU `usageCache`, cached
+    `HasQueuedMessages()` / `LocalMergedCards()` / `OrphanedTurnCards()`, and revision-gated channel sync / `WatchChanges`.
+  - Both harness runtime archives and `RUNTIME_SOURCES_SHA` are bit-for-bit unchanged from `0.6.431-antigravity.11`, so
+    existing installations reuse their staged runtime immediately without re-downloading ~775 MB.
+
 ## 0.6.431.53 (2026-12-08)
 
 - **Fix: Reduce idle Raspberry Pi CPU load, operator GC thrashing, and Home Assistant backup size.**
