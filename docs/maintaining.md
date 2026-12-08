@@ -85,6 +85,12 @@ cosign verify-blob --bundle SHA256SUMS.sigstore.json SHA256SUMS --certificate-oi
 Weekly check of upstream `dbpprt/dieter` for changes to the daemon CLI, daemon API/env, harness runtime
 and release artifacts that affect the add-on (a scheduled task).
 
+- **2026-12-08**, fork release **`0.6.431-antigravity.12`** (`a5fd3ff8`, `JustinNeumann/dieter#6`): `antigravity.11`
+  plus daemon idle-CPU fixes (single-tab `agy models` parsing and discovery cooldown/backoff, 15 m detached
+  singleflight catalog refresh, revision-cached replica snapshots and `kanban.Store` directory projections, 4,096-entry
+  LRU token-usage cache, cached `LocalMergedCards` / `HasQueuedMessages` / `OrphanedTurnCards`, and revision-gated
+  channel sync / `WatchChanges`). Harness runtime sources and both harness archives are bit-for-bit unchanged; daemon
+  tarball checksums from its `SHA256SUMS`, verified with cosign v3.1.6. Bumped in 0.6.431.54.
 - **2026-11-30**, screened through upstream **v0.7.462** (`a762d88b`, latest GitHub release; also **v0.7.453**–**v0.7.461**)
   and main (`f4959af1`), from main `526f3387` (the screen of 2026-11-23): 24 commits. Relevant ones:
   - Agent memory across machines (`a1591bef` v0.7.458, #241) and built-in MiniLM vector embeddings (`98d38338` v0.7.461,
